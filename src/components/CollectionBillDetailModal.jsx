@@ -67,16 +67,18 @@ export default function CollectionBillDetailModal({ collectionBill, isOpen, onCl
                 <span>Retry Stock Sync</span>
               </button>
             )}
-            <button
-              onClick={() => {
-                onClose();
-                if (onEdit) onEdit(collectionBill);
-              }}
-              className="flex items-center gap-1.5 bg-zinc-850 hover:bg-zinc-800 text-zinc-200 border border-zinc-750 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors"
-            >
-              <Edit3 className="h-4 w-4" />
-              <span>Edit / Add Items</span>
-            </button>
+            {collectionBill.isDraft && (
+              <button
+                onClick={() => {
+                  onClose();
+                  if (onEdit) onEdit(collectionBill);
+                }}
+                className="flex items-center gap-1.5 bg-zinc-850 hover:bg-zinc-800 text-zinc-200 border border-zinc-750 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors"
+              >
+                <Edit3 className="h-4 w-4" />
+                <span>Edit / Add Items</span>
+              </button>
+            )}
             {/* <button
               onClick={handlePrint}
               className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors"

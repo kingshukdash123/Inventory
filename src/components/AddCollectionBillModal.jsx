@@ -1,7 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Plus, Trash2, Calculator, Check, AlertCircle, HardDrive, Loader2 } from 'lucide-react';
-import { calculateLineItem, calculateBillSummary, formatCurrency } from '../utils/calculations';
+import { calculateLineItem, calculateBillSummary, formatCurrency, isValidExpiryDate, formatExpiryInput, normalizeExpiryOnBlur } from '../utils/calculations';
 import { fetchStockItemsFromFirestore } from '../services/stockService';
+import CollectionBillReviewModal from './CollectionBillReviewModal';
+import SecurityPinModal from './SecurityPinModal';
+import { assertOnline } from '../utils/networkUtils';
+import { recordSystemActivity } from '../services/systemAuditService';
 
 export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollectionBill, collectionBillToEdit = null }) {
   const [collectionBillNo, setCollectionBillNo] = useState('');
@@ -11,6 +15,8 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitMode, setSubmitMode] = useState(''); // 'local' | 'firestore'
   const [errorMessage, setErrorMessage] = useState('');
+  const [showReviewModal, setShowReviewModal] = useState(false);
+  const [showPinModal, setShowPinModal] = useState(false);
   const [items, setItems] = useState([]);
   const prevItemsLengthRef = useRef(0);
   const billNoInputRef = useRef(null);
@@ -57,7 +63,10 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
       setSupplierName(collectionBillToEdit.supplierName || '');
       setInvoiceDate(collectionBillToEdit.invoiceDate || new Date().toISOString().split('T')[0]);
       setNotes(collectionBillToEdit.notes || '');
-      setItems(collectionBillToEdit.items && collectionBillToEdit.items.length > 0 ? collectionBillToEdit.items : [
+      setItems(collectionBillToEdit.items && collectionBillToEdit.items.length > 0 ? collectionBillToEdit.items.map(it => ({
+        ...it,
+        expiryDate: normalizeExpiryOnBlur(it.expiryDate)
+      })) : [
         {
           itemName: '',
           quantity: 1,
@@ -118,36 +127,19 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
     setItems(updated);
   };
 
-  // Handle expiry date input MM/YY formatting with backspace check
+  // Handle expiry date input MM/YYYY formatting with auto-prefixing and backspace check
   const handleExpiryChange = (index, value) => {
     const prevValue = items[index]?.expiryDate || '';
-    
-    // If user is deleting text, let the default edit take place
-    if (value.length < prevValue.length) {
-      // If deleting the slash itself, delete the preceding month digit too to avoid getting stuck
-      if (prevValue.endsWith('/') && value.length === 2) {
-        handleItemChange(index, 'expiryDate', value.slice(0, 1));
-        return;
-      }
-      handleItemChange(index, 'expiryDate', value);
-      return;
+    const formatted = formatExpiryInput(value, prevValue);
+    handleItemChange(index, 'expiryDate', formatted);
+  };
+
+  const handleExpiryBlur = (index) => {
+    const currentVal = items[index]?.expiryDate || '';
+    const normalized = normalizeExpiryOnBlur(currentVal);
+    if (normalized !== currentVal) {
+      handleItemChange(index, 'expiryDate', normalized);
     }
-
-    // Keep only digits
-    const digits = value.replace(/\D/g, '');
-    let formatted = '';
-
-    if (digits.length > 0) {
-      const month = digits.slice(0, 2);
-      formatted = month;
-
-      if (digits.length >= 2) {
-        const year = digits.slice(2, 4);
-        formatted = `${month}/${year}`;
-      }
-    }
-
-    handleItemChange(index, 'expiryDate', formatted.slice(0, 5));
   };
 
   // Fetch matching stock items and filter unique medicine names
@@ -227,7 +219,7 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
         itemName: latestItem.medicineName.toUpperCase(),
         quantity: '', // quantity is empty
         batchNo: latestItem.batchNo.toUpperCase(),
-        expiryDate: latestItem.expiryDate,
+        expiryDate: normalizeExpiryOnBlur(latestItem.expiryDate),
         mrp: latestItem.mrp || '',
         doctorDisc: latestItem.doctorDisc || 0,
         discount: latestItem.discount || 0,
@@ -451,20 +443,121 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
       return;
     }
 
+    // Validation: Expiry Date format MM/YYYY (auto-normalize on submit)
+    const normalizedItems = [...items];
+    let hasNormChanges = false;
+    for (let idx = 0; idx < normalizedItems.length; idx++) {
+      const it = normalizedItems[idx];
+      const normExpiry = normalizeExpiryOnBlur(it.expiryDate);
+      if (normExpiry !== it.expiryDate) {
+        normalizedItems[idx] = { ...it, expiryDate: normExpiry };
+        hasNormChanges = true;
+      }
+      if (normExpiry && !isValidExpiryDate(normExpiry)) {
+        setErrorMessage(
+          `Expiry date for "${it.itemName || 'item'}" must be in MM/YYYY format (e.g. 05/2028).`
+        );
+        return;
+      }
+    }
+    if (hasNormChanges) {
+      setItems(normalizedItems);
+    }
+
+    if (saveMode === 'local') {
+      try {
+        setIsSubmitting(true);
+        setSubmitMode('local');
+        setErrorMessage('');
+        await onSaveCollectionBill({
+          billNo: collectionBillNo,
+          supplierName,
+          invoiceDate,
+          notes,
+          items: items
+        }, collectionBillToEdit ? collectionBillToEdit.id : null, 'local');
+        onClose();
+      } catch (err) {
+        setErrorMessage(err.message || 'Failed to save draft collection bill.');
+      } finally {
+        setIsSubmitting(false);
+        setSubmitMode('');
+      }
+      return;
+    }
+
+    // saveMode === 'firestore' (Publishing to Stock)
     try {
+      assertOnline();
+    } catch (netErr) {
+      setErrorMessage(netErr.message || 'You are offline. Cannot publish bill without internet connection.');
+      return;
+    }
+
+    // Step 1: Open Review Modal
+    setShowReviewModal(true);
+  };
+
+  const handleReviewConfirmed = () => {
+    setShowReviewModal(false);
+    setShowPinModal(true);
+  };
+
+  const handlePinSuccess = async ({ reason }) => {
+    try {
+      assertOnline();
       setIsSubmitting(true);
-      setSubmitMode(saveMode);
+      setSubmitMode('firestore');
       setErrorMessage('');
-      await onSaveCollectionBill({
+
+      const billPayload = {
         billNo: collectionBillNo,
         supplierName,
         invoiceDate,
         notes,
         items: items
-      }, collectionBillToEdit ? collectionBillToEdit.id : null, saveMode);
+      };
+
+      await onSaveCollectionBill(
+        billPayload,
+        collectionBillToEdit ? collectionBillToEdit.id : null,
+        'firestore'
+      );
+
+      // Record system activity audit log with full items snapshot
+      await recordSystemActivity({
+        actionType: 'COLLECTION_BILL_PUBLISH',
+        targetCollection: 'collection_bill',
+        targetDocId: collectionBillNo || 'NEW_COLLECTION_BILL',
+        billNo: collectionBillNo,
+        targetName: supplierName,
+        details: {
+          billNo: collectionBillNo,
+          supplierName,
+          invoiceDate,
+          itemCount: calculatedItems.length,
+          grandTotal: summary.grandTotal,
+          items: calculatedItems.map(i => ({
+            itemName: i.itemName,
+            batchNo: i.batchNo,
+            expiryDate: i.expiryDate,
+            quantity: i.quantity,
+            rate: i.doctorRate || i.rate || i.mrp,
+            mrp: i.mrp,
+            doctorDisc: i.doctorDisc,
+            discount: i.discount,
+            amount: i.amount
+          })),
+          summary: summary
+        },
+        reason: reason || 'Authorized collection bill publish'
+      }).catch(err => console.error('Activity logging error:', err));
+
+      setShowPinModal(false);
       onClose();
     } catch (err) {
-      setErrorMessage(err.message || 'Failed to save collection bill.');
+      console.error('Publishing collection bill failed:', err);
+      setErrorMessage(err.message || 'Failed to publish collection bill. Verify network connection.');
     } finally {
       setIsSubmitting(false);
       setSubmitMode('');
@@ -659,9 +752,16 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
                         <td className="p-2">
                           <input
                             type="text"
+                            placeholder="MM/YYYY"
+                            maxLength={7}
                             value={rawItem.expiryDate}
                             onChange={(e) => handleExpiryChange(index, e.target.value)}
-                            className="w-full bg-zinc-950 border border-zinc-800 focus:border-zinc-500 rounded px-2 py-1 text-xs text-zinc-200 text-center font-mono outline-none"
+                            onBlur={() => handleExpiryBlur(index)}
+                            className={`w-full bg-zinc-950 border rounded px-2 py-1 text-xs text-center font-mono outline-none transition-colors ${
+                              rawItem.expiryDate && !isValidExpiryDate(rawItem.expiryDate)
+                                ? 'border-rose-500/80 focus:border-rose-500 text-rose-300'
+                                : 'border-zinc-800 focus:border-zinc-500 text-zinc-200'
+                            }`}
                           />
                         </td>
 
@@ -818,20 +918,22 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
 
         {/* Modal Footer */}
         <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-900/60 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={(e) => handleSubmit(e, 'local')}
-            disabled={isSubmitting}
-            className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 border border-zinc-800 text-xs font-semibold px-4 py-2 rounded-lg transition-all disabled:opacity-50"
-            title="Save as a draft bill"
-          >
-            {isSubmitting && submitMode === 'local' ? (
-              <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
-            ) : (
-              <HardDrive className="h-4 w-4 text-zinc-400" />
-            )}
-            <span>{isSubmitting && submitMode === 'local' ? 'Saving Draft...' : 'Save Draft'}</span>
-          </button>
+          {(!collectionBillToEdit || collectionBillToEdit.isDraft) ? (
+            <button
+              type="button"
+              onClick={(e) => handleSubmit(e, 'local')}
+              disabled={isSubmitting}
+              className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 border border-zinc-800 text-xs font-semibold px-4 py-2 rounded-lg transition-all disabled:opacity-50"
+              title="Save as a draft bill"
+            >
+              {isSubmitting && submitMode === 'local' ? (
+                <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
+              ) : (
+                <HardDrive className="h-4 w-4 text-zinc-400" />
+              )}
+              <span>{isSubmitting && submitMode === 'local' ? 'Saving Draft...' : 'Save Draft'}</span>
+            </button>
+          ) : <div />}
 
           <div className="flex items-center gap-3">
             <button
@@ -861,6 +963,30 @@ export default function AddCollectionBillModal({ isOpen, onClose, onSaveCollecti
           </div>
         </div>
       </div>
+
+      {/* 2-Step Verification Modals */}
+      <CollectionBillReviewModal
+        isOpen={showReviewModal}
+        onClose={() => setShowReviewModal(false)}
+        onConfirmPublish={handleReviewConfirmed}
+        collectionBillData={{
+          billNo: collectionBillNo,
+          supplierName,
+          invoiceDate,
+          items: calculatedItems,
+          summary
+        }}
+      />
+
+      <SecurityPinModal
+        isOpen={showPinModal}
+        onClose={() => setShowPinModal(false)}
+        onSuccess={handlePinSuccess}
+        actionTitle="Authorize Stock Publish"
+        actionDescription="Enter your 4-digit Security PIN to add items to live stock."
+        requireReason={false}
+        reasonPlaceholder="e.g. New stock consignment received from supplier (optional)..."
+      />
     </div>
   );
 }

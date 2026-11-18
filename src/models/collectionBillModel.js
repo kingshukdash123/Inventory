@@ -174,7 +174,7 @@ export class CollectionBill {
             summary: CollectionBillSummary.fromJson(json.summary || {}),
             createdAt: json.createdAt?.toDate?.() || json.createdAt || "",
             isDraft: json.isDraft || false,
-            addedToStock: json.addedToStock || false,
+            addedToStock: json.addedToStock !== undefined ? Boolean(json.addedToStock) : !json.isDraft,
         });
     }
 

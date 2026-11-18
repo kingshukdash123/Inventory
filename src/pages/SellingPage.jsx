@@ -4,7 +4,11 @@ import SellingBillsList from '../components/SellingBillsList';
 import AddSellingBillModal from '../components/AddSellingBillModal';
 import SellingBillDetailModal from '../components/SellingBillDetailModal';
 import BillPreviewModal from '../components/BillPreviewModal';
+import SellingBillReviewModal from '../components/SellingBillReviewModal';
+import SecurityPinModal from '../components/SecurityPinModal';
 import { useDialog } from '../context/DialogContext';
+import { assertOnline } from '../utils/networkUtils';
+import { recordSystemActivity } from '../services/systemAuditService';
 
 import { 
   addSellingBillToFirestore, 
@@ -26,6 +30,8 @@ export default function SellingPage({ searchQuery }) {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isFetching, setIsFetching] = useState(true);
   const [isActionLoading, setIsActionLoading] = useState(false);
+  const [reviewDraftBill, setReviewDraftBill] = useState(null);
+  const [pinModalConfig, setPinModalConfig] = useState(null);
 
   const { triggerAlert, triggerConfirm } = useDialog();
 
@@ -77,22 +83,6 @@ export default function SellingPage({ searchQuery }) {
   const handleSaveSellingBill = async (sellingBillData, existingSellingBillId, saveMode = 'firestore') => {
     const isDraft = saveMode === 'local';
 
-    if (!isDraft) {
-      const billLabel = sellingBillData.billNo || (sellingBillData.previewBillNo ? `#${sellingBillData.previewBillNo}` : 'new invoice');
-      const isConfirmed = await triggerConfirm(
-        'Save Invoice Confirmation',
-        existingSellingBillId && !sellingBillToEdit?.isDraft
-          ? `Are you sure you want to update and save changes to selling bill ${billLabel}?`
-          : `Are you sure you want to save doctor bill ${billLabel}? This will update medicine stock and doctor balance.`,
-        'info',
-        'Save Invoice'
-      );
-
-      if (!isConfirmed) {
-        throw new Error('Cancelled');
-      }
-    }
-
     try {
       setIsActionLoading(true);
       let result = null;
@@ -124,80 +114,180 @@ export default function SellingPage({ searchQuery }) {
       console.error('Database save/update bill failed:', error);
       triggerAlert(
         'Error Saving',
-        'Failed to save selling bill. Verify connection and stock levels.',
+        error.message || 'Failed to save selling bill. Verify connection and stock levels.',
         'danger'
       );
+      throw error;
     } finally {
       setIsActionLoading(false);
     }
   };
 
-  // Save a Draft Bill directly
-  const handlePublishDraftSellingBill = async (draftSellingBill) => {
-    const isConfirmed = await triggerConfirm(
-      'Save Invoice Confirmation',
-      `Are you sure you want to save draft selling bill ${draftSellingBill.billNo}? This will update medicine stock and doctor balance.`,
-      'info',
-      'Save Invoice'
-    );
-
-    if (!isConfirmed) return;
-
+  // Save a Draft Bill directly with 2-Step Verification
+  const handlePublishDraftSellingBill = (draftSellingBill) => {
     try {
-      setIsActionLoading(true);
-      const published = await publishDraftSellingBillToFirestore(draftSellingBill);
-      if (selectedSellingBill && selectedSellingBill.id === draftSellingBill.id) {
-        setSelectedSellingBill(published);
-      }
-      
-      // Refresh doctor dues
-      const docs = await fetchDoctorsFromFirestore();
-      setDoctors(docs);
-
-    } catch (error) {
-      console.error('Failed to save draft:', error);
-      triggerAlert(
-        'Save Failed',
-        'Failed to save draft selling bill. Check connection or stock availability.',
-        'danger'
-      );
-    } finally {
-      setIsActionLoading(false);
+      assertOnline();
+    } catch (netErr) {
+      triggerAlert('Network Error', netErr.message, 'danger');
+      return;
     }
+    setReviewDraftBill(draftSellingBill);
+  };
+
+  const handleConfirmDraftReview = () => {
+    const draft = reviewDraftBill;
+    setReviewDraftBill(null);
+    if (!draft) return;
+
+    setPinModalConfig({
+      actionTitle: 'Authorize Invoice Publish',
+      actionDescription: `Enter 4-digit Security PIN to verify bill ${draft.billNo} and deduct stock items.`,
+      requireReason: false,
+      reasonPlaceholder: 'e.g. Approved draft sale for doctor (optional)...',
+      onSuccess: async ({ reason }) => {
+        try {
+          assertOnline();
+          setIsActionLoading(true);
+          const published = await publishDraftSellingBillToFirestore(draft);
+          if (selectedSellingBill && selectedSellingBill.id === draft.id) {
+            setSelectedSellingBill(published);
+          }
+          const docs = await fetchDoctorsFromFirestore();
+          setDoctors(docs);
+
+          await recordSystemActivity({
+            actionType: 'SELLING_BILL_PUBLISH',
+            targetCollection: 'selling_bill',
+            targetDocId: draft.billNo || draft.id,
+            billNo: draft.billNo,
+            targetName: draft.doctorName,
+            details: {
+              billNo: draft.billNo,
+              doctorName: draft.doctorName,
+              invoiceDate: draft.invoiceDate,
+              itemCount: (draft.items || []).length,
+              grandTotal: draft.summary?.grandTotal || 0,
+              items: (draft.items || []).map(i => ({
+                itemName: i.itemName,
+                batchNo: i.batchNo,
+                expiryDate: i.expiryDate,
+                quantity: i.quantity,
+                rate: i.rate || i.mrp,
+                mrp: i.mrp,
+                discount: i.discount,
+                amount: i.amount
+              })),
+              summary: draft.summary || {}
+            },
+            reason: reason || 'Published draft doctor selling bill'
+          }).catch(err => console.warn('Audit error:', err));
+
+          triggerAlert('Invoice Published', `Invoice ${draft.billNo} successfully published and stock deducted!`, 'success');
+        } catch (error) {
+          console.error('Failed to save draft:', error);
+          triggerAlert('Save Failed', error.message || 'Failed to save draft selling bill. Check stock availability.', 'danger');
+        } finally {
+          setIsActionLoading(false);
+          setPinModalConfig(null);
+        }
+      }
+    });
   };
 
   // Delete bill from Firestore (reverts stock and doctor balances automatically)
   const handleDeleteSellingBill = async (sellingBillId, isDraft = false) => {
+    const targetBill = (isDraft ? draftSellingBills : officialSellingBills).find(b => b.id === sellingBillId);
+
     const isConfirmed = await triggerConfirm(
       'Delete Invoice Confirmation',
-      `Are you sure you want to permanently delete this ${isDraft ? 'draft' : 'saved'} selling invoice? Reverting this action will restock medicines and reduce doctor outstanding dues.`,
+      `Are you sure you want to permanently delete this ${isDraft ? 'draft' : 'saved'} selling invoice? ${!isDraft ? 'Reverting this action will restock medicines and reduce doctor outstanding balance.' : ''}`,
       'danger',
       'Delete Invoice'
     );
 
     if (!isConfirmed) return;
 
-    try {
-      setIsActionLoading(true);
-      await deleteSellingBillFromFirestore(sellingBillId);
-      if (selectedSellingBill && selectedSellingBill.id === sellingBillId) {
-        setSelectedSellingBill(null);
+    if (isDraft) {
+      try {
+        setIsActionLoading(true);
+        await deleteSellingBillFromFirestore(sellingBillId);
+        if (selectedSellingBill && selectedSellingBill.id === sellingBillId) {
+          setSelectedSellingBill(null);
+        }
+        await recordSystemActivity({
+          actionType: 'SELLING_BILL_DELETE',
+          targetCollection: 'selling_bill',
+          targetDocId: targetBill?.billNo || sellingBillId,
+          billNo: targetBill?.billNo || '',
+          targetName: targetBill?.doctorName || '',
+          details: { 
+            isDraft: true,
+            billNo: targetBill?.billNo || '',
+            doctorName: targetBill?.doctorName || '',
+            grandTotal: targetBill?.summary?.grandTotal || 0,
+            itemCount: (targetBill?.items || []).length
+          },
+          reason: 'Deleted draft selling bill'
+        }).catch(err => console.warn('Audit error:', err));
+      } catch (error) {
+        console.error('Database delete failed:', error);
+        triggerAlert('Delete Failed', error.message || 'Failed to delete draft bill.', 'danger');
+      } finally {
+        setIsActionLoading(false);
       }
-
-      // Refresh doctor balances
-      const docs = await fetchDoctorsFromFirestore();
-      setDoctors(docs);
-
-    } catch (error) {
-      console.error('Database delete failed:', error);
-      triggerAlert(
-        'Delete Failed',
-        'Failed to delete selling bill. Please check your network connection.',
-        'danger'
-      );
-    } finally {
-      setIsActionLoading(false);
+      return;
     }
+
+    // Published bill requires PIN
+    setPinModalConfig({
+      actionTitle: 'Authorize Invoice Deletion',
+      actionDescription: 'Deleting a published selling bill restocks inventory and adjusts doctor balance. Enter 4-digit PIN to confirm.',
+      requireReason: false,
+      reasonPlaceholder: 'Reason for deleting published invoice (optional)...',
+      onSuccess: async ({ reason }) => {
+        try {
+          assertOnline();
+          setIsActionLoading(true);
+          await deleteSellingBillFromFirestore(sellingBillId);
+          if (selectedSellingBill && selectedSellingBill.id === sellingBillId) {
+            setSelectedSellingBill(null);
+          }
+          const docs = await fetchDoctorsFromFirestore();
+          setDoctors(docs);
+
+          await recordSystemActivity({
+            actionType: 'SELLING_BILL_DELETE',
+            targetCollection: 'selling_bill',
+            targetDocId: targetBill?.billNo || sellingBillId,
+            billNo: targetBill?.billNo || '',
+            targetName: targetBill?.doctorName || '',
+            details: { 
+              isDraft: false,
+              billNo: targetBill?.billNo || '',
+              doctorName: targetBill?.doctorName || '',
+              grandTotal: targetBill?.summary?.grandTotal || 0,
+              itemCount: (targetBill?.items || []).length,
+              items: (targetBill?.items || []).map(i => ({
+                itemName: i.itemName,
+                batchNo: i.batchNo,
+                quantity: i.quantity,
+                rate: i.rate || i.mrp,
+                amount: i.amount
+              }))
+            },
+            reason: reason || 'Authorized deletion of published doctor invoice'
+          }).catch(err => console.warn('Audit error:', err));
+
+          triggerAlert('Invoice Deleted', 'Invoice deleted, medicines restocked, and doctor balance updated.', 'success');
+        } catch (error) {
+          console.error('Database delete failed:', error);
+          triggerAlert('Delete Failed', error.message || 'Failed to delete selling bill. Check connection.', 'danger');
+        } finally {
+          setIsActionLoading(false);
+          setPinModalConfig(null);
+        }
+      }
+    });
   };
 
   // Calculate sum of outstanding dues from the doctor list
@@ -258,6 +348,25 @@ export default function SellingPage({ searchQuery }) {
         isOpen={!!billToPreview}
         onClose={() => setBillToPreview(null)}
         sellingBill={billToPreview}
+      />
+
+      {/* Review Modal for Direct Draft Publish */}
+      <SellingBillReviewModal
+        isOpen={!!reviewDraftBill}
+        onClose={() => setReviewDraftBill(null)}
+        onConfirmPublish={handleConfirmDraftReview}
+        sellingBillData={reviewDraftBill}
+      />
+
+      {/* Reusable Security PIN Modal for Selling Page */}
+      <SecurityPinModal
+        isOpen={!!pinModalConfig}
+        onClose={() => setPinModalConfig(null)}
+        onSuccess={pinModalConfig?.onSuccess}
+        actionTitle={pinModalConfig?.actionTitle}
+        actionDescription={pinModalConfig?.actionDescription}
+        requireReason={pinModalConfig?.requireReason}
+        reasonPlaceholder={pinModalConfig?.reasonPlaceholder}
       />
     </>
   );

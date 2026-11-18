@@ -1,11 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
-import { X, Plus, Trash2, Calculator, Check, AlertCircle, HardDrive, Loader2, Building2, Users, Receipt } from 'lucide-react';
-import { calculateSellingLineItem, calculateSellingBillSummary, formatCurrency, compareExpiryAsc } from '../utils/calculations';
+import { X, Plus, Trash2, Calculator, Check, AlertCircle, HardDrive, Loader2, Building2, Users, Receipt, Lock } from 'lucide-react';
+import { calculateSellingLineItem, calculateSellingBillSummary, formatCurrency, compareExpiryAsc, isValidExpiryDate, formatExpiryInput, normalizeExpiryOnBlur } from '../utils/calculations';
 import { fetchStockItemsFromFirestore } from '../services/stockService';
 import { fetchDoctorsFromFirestore } from '../services/doctorService';
 import { fetchSellerDetailsFromFirestore } from '../services/settingsService';
 import { fetchSellingBillsFromFirestore } from '../services/sellingBillService';
 import { peekNextDoctorBillNumber } from '../services/billSequenceService';
+import SellingBillReviewModal from './SellingBillReviewModal';
+import SecurityPinModal from './SecurityPinModal';
+import { assertOnline } from '../utils/networkUtils';
+import { recordSystemActivity } from '../services/systemAuditService';
 
 export default function AddSellingBillModal({ 
   isOpen, 
@@ -28,6 +32,10 @@ export default function AddSellingBillModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitMode, setSubmitMode] = useState(''); // 'local' | 'firestore'
   const [errorMessage, setErrorMessage] = useState('');
+  const [showReviewModal, setShowReviewModal] = useState(false);
+  const [showPinModal, setShowPinModal] = useState(false);
+  const pendingAndPrintRef = useRef(false);
+  const isPublishedEdit = Boolean(sellingBillToEdit && !sellingBillToEdit.isDraft);
   const [items, setItems] = useState([]);
   const [previewBillNo, setPreviewBillNo] = useState('');
   const [isBillNoLoading, setIsBillNoLoading] = useState(false);
@@ -215,7 +223,9 @@ export default function AddSellingBillModal({
       setFixedDiscount(sellingBillToEdit.summary?.fixedDiscount !== undefined && sellingBillToEdit.summary?.fixedDiscount !== null ? sellingBillToEdit.summary.fixedDiscount : (sellingBillToEdit.fixedDiscount || ''));
       setItems(sellingBillToEdit.items && sellingBillToEdit.items.length > 0 ? sellingBillToEdit.items.map(item => ({
         ...item,
-        discount: item.discount !== undefined ? item.discount : ''
+        expiryDate: normalizeExpiryOnBlur(item.expiryDate),
+        discount: item.discount !== undefined ? item.discount : '',
+        isExistingItem: !sellingBillToEdit.isDraft
       })) : [
         {
           itemName: '',
@@ -226,7 +236,8 @@ export default function AddSellingBillModal({
           discount: '',
           cgstPercent: 2.5,
           sgstPercent: 2.5,
-          availableQty: 9999
+          availableQty: 9999,
+          isExistingItem: false
         }
       ]);
     } else {
@@ -253,7 +264,8 @@ export default function AddSellingBillModal({
           discount: '',
           cgstPercent: 2.5,
           sgstPercent: 2.5,
-          availableQty: 9999
+          availableQty: 9999,
+          isExistingItem: false
         }
       ]);
     }
@@ -447,35 +459,19 @@ export default function AddSellingBillModal({
     setItems(updated);
   };
 
-  // Handle expiry date input MM/YY formatting with backspace check
+  // Handle expiry date input MM/YYYY formatting with auto-prefixing and backspace check
   const handleExpiryChange = (index, value) => {
     const prevValue = items[index]?.expiryDate || '';
-    
-    // If user is deleting text, let the default edit take place
-    if (value.length < prevValue.length) {
-      if (prevValue.endsWith('/') && value.length === 2) {
-        handleItemChange(index, 'expiryDate', value.slice(0, 1));
-        return;
-      }
-      handleItemChange(index, 'expiryDate', value);
-      return;
+    const formatted = formatExpiryInput(value, prevValue);
+    handleItemChange(index, 'expiryDate', formatted);
+  };
+
+  const handleExpiryBlur = (index) => {
+    const currentVal = items[index]?.expiryDate || '';
+    const normalized = normalizeExpiryOnBlur(currentVal);
+    if (normalized !== currentVal) {
+      handleItemChange(index, 'expiryDate', normalized);
     }
-
-    // Keep only digits
-    const digits = value.replace(/\D/g, '');
-    let formatted = '';
-
-    if (digits.length > 0) {
-      const month = digits.slice(0, 2);
-      formatted = month;
-
-      if (digits.length >= 2) {
-        const year = digits.slice(2, 4);
-        formatted = `${month}/${year}`;
-      }
-    }
-
-    handleItemChange(index, 'expiryDate', formatted.slice(0, 5));
   };
 
   // Fetch matching stock items and filter unique medicine names + batches
@@ -532,6 +528,7 @@ export default function AddSellingBillModal({
 
   // Handle typing inside medicine name field with debouncing
   const handleItemNameChange = (index, value) => {
+    if (isPublishedEdit && items[index]?.isExistingItem) return;
     handleItemChange(index, 'itemName', value);
     setActiveRowIndex(index);
     setSelectedSuggestionIndex(-1);
@@ -565,7 +562,7 @@ export default function AddSellingBillModal({
       itemName: medName,
       quantity: '', // Keep quantity empty
       batchNo: stockItem.batchNo.toUpperCase(),
-      expiryDate: stockItem.expiryDate,
+      expiryDate: normalizeExpiryOnBlur(stockItem.expiryDate),
       mrp: stockItem.mrp || 0,
       discount: prevDiscount, // only taken from that doctor's last bill with this product, else empty ('')
       cgstPercent: stockItem.cgstPercent || 2.5,
@@ -643,7 +640,8 @@ export default function AddSellingBillModal({
         discount: '',
         cgstPercent: 2.5,
         sgstPercent: 2.5,
-        availableQty: 9999
+        availableQty: 9999,
+        isExistingItem: false
       }
     ]);
   };
@@ -651,6 +649,7 @@ export default function AddSellingBillModal({
   // Remove line item row
   const handleRemoveItemRow = (index) => {
     if (items.length === 1) return;
+    if (isPublishedEdit && items[index]?.isExistingItem) return;
     setItems(items.filter((_, i) => i !== index));
   };
 
@@ -804,6 +803,27 @@ export default function AddSellingBillModal({
       return;
     }
 
+    // Validation: Expiry Date format MM/YYYY (auto-normalize on submit)
+    const normalizedItems = [...items];
+    let hasNormChanges = false;
+    for (let idx = 0; idx < normalizedItems.length; idx++) {
+      const it = normalizedItems[idx];
+      const normExpiry = normalizeExpiryOnBlur(it.expiryDate);
+      if (normExpiry !== it.expiryDate) {
+        normalizedItems[idx] = { ...it, expiryDate: normExpiry };
+        hasNormChanges = true;
+      }
+      if (normExpiry && !isValidExpiryDate(normExpiry)) {
+        setErrorMessage(
+          `Expiry date for "${it.itemName || 'item'}" must be in MM/YYYY format (e.g. 05/2028).`
+        );
+        return;
+      }
+    }
+    if (hasNormChanges) {
+      setItems(normalizedItems);
+    }
+
     // Validation: check stock limit
     if (saveMode === 'firestore') {
       const stockViolation = items.find(i => Number(i.quantity) > i.availableQty);
@@ -813,11 +833,60 @@ export default function AddSellingBillModal({
       }
     }
 
+    if (saveMode === 'local') {
+      try {
+        setIsSubmitting(true);
+        setSubmitMode('local');
+        setErrorMessage('');
+        await onSaveSellingBill({
+          billNo: sellingBillToEdit ? sellingBillNo : '',
+          previewBillNo: previewBillNo,
+          doctorId,
+          doctorName,
+          doctorPhone,
+          doctorAddress,
+          doctorTaxId,
+          doctorDlNo: (doctorDlNo || '').toUpperCase().trim(),
+          invoiceDate,
+          notes,
+          fixedDiscount: Number(fixedDiscount) || 0,
+          items: items
+        }, sellingBillToEdit ? sellingBillToEdit.id : null, 'local');
+        onClose();
+      } catch (err) {
+        setErrorMessage(err.message || 'Failed to save draft selling bill.');
+      } finally {
+        setIsSubmitting(false);
+        setSubmitMode('');
+      }
+      return;
+    }
+
+    // saveMode === 'firestore' (Publishing to Stock or Financial Revision)
     try {
+      assertOnline();
+    } catch (netErr) {
+      setErrorMessage(netErr.message || 'You are offline. Cannot save selling bill without internet connection.');
+      return;
+    }
+
+    pendingAndPrintRef.current = andPrint;
+    setShowReviewModal(true);
+  };
+
+  const handleReviewConfirmed = () => {
+    setShowReviewModal(false);
+    setShowPinModal(true);
+  };
+
+  const handlePinSuccess = async ({ reason }) => {
+    try {
+      assertOnline();
       setIsSubmitting(true);
-      setSubmitMode(saveMode);
+      setSubmitMode('firestore');
       setErrorMessage('');
-      const savedBill = await onSaveSellingBill({
+
+      const billPayload = {
         billNo: sellingBillToEdit ? sellingBillNo : '',
         previewBillNo: previewBillNo,
         doctorId,
@@ -829,19 +898,116 @@ export default function AddSellingBillModal({
         invoiceDate,
         notes,
         fixedDiscount: Number(fixedDiscount) || 0,
-        items: items
-      }, sellingBillToEdit ? sellingBillToEdit.id : null, saveMode);
-      
+        items: calculatedItems
+      };
+
+      const savedBill = await onSaveSellingBill(
+        billPayload,
+        sellingBillToEdit ? sellingBillToEdit.id : null,
+        'firestore'
+      );
+
+      // Compute detailed field diffs if this was a financial revision
+      let fieldDiffs = null;
+      if (isPublishedEdit && sellingBillToEdit) {
+        const oldSummary = sellingBillToEdit.summary || {};
+        const oldGrandTotal = Number(oldSummary.grandTotal || 0);
+        const newGrandTotal = Number(summary.grandTotal || 0);
+        const oldFixedDisc = Number(oldSummary.fixedDiscount || sellingBillToEdit.fixedDiscount || 0);
+        const newFixedDisc = Number(fixedDiscount || 0);
+
+        const originalItems = sellingBillToEdit.items || [];
+        const modifiedItems = [];
+        const addedItems = [];
+
+        calculatedItems.forEach((item, idx) => {
+          if (item.isExistingItem && idx < originalItems.length) {
+            const orig = originalItems[idx];
+            const changes = [];
+            if (Number(item.discount || 0) !== Number(orig.discount || 0)) {
+              changes.push({ field: 'Discount', oldVal: `${orig.discount || 0}%`, newVal: `${item.discount || 0}%` });
+            }
+            if (Number(item.mrp || 0) !== Number(orig.mrp || 0)) {
+              changes.push({ field: 'MRP', oldVal: `₹${orig.mrp}`, newVal: `₹${item.mrp}` });
+            }
+            if (Number(item.cgstPercent || 0) !== Number(orig.cgstPercent || 0)) {
+              changes.push({ field: 'CGST', oldVal: `${orig.cgstPercent || 0}%`, newVal: `${item.cgstPercent || 0}%` });
+            }
+            if (Number(item.sgstPercent || 0) !== Number(orig.sgstPercent || 0)) {
+              changes.push({ field: 'SGST', oldVal: `${orig.sgstPercent || 0}%`, newVal: `${item.sgstPercent || 0}%` });
+            }
+            if (changes.length > 0) {
+              modifiedItems.push({
+                itemName: item.itemName,
+                batchNo: item.batchNo,
+                changes
+              });
+            }
+          } else if (!item.isExistingItem) {
+            addedItems.push({
+              itemName: item.itemName,
+              batchNo: item.batchNo,
+              quantity: item.quantity,
+              rate: item.rate || item.mrp,
+              amount: item.amount
+            });
+          }
+        });
+
+        fieldDiffs = {
+          grandTotal: { before: oldGrandTotal, after: newGrandTotal, diff: newGrandTotal - oldGrandTotal },
+          fixedDiscount: { before: oldFixedDisc, after: newFixedDisc },
+          modifiedItems,
+          addedItems
+        };
+      }
+
+      // Record system activity audit log with full details snapshot and diffs
+      await recordSystemActivity({
+        actionType: isPublishedEdit ? 'SELLING_BILL_EDIT_FINANCIAL' : 'SELLING_BILL_PUBLISH',
+        targetCollection: 'selling_bill',
+        targetDocId: sellingBillToEdit?.id || sellingBillToEdit?.billNo || previewBillNo || 'NEW_SELLING_BILL',
+        billNo: sellingBillToEdit?.billNo || sellingBillNo || previewBillNo,
+        targetName: doctorName,
+        details: {
+          billNo: sellingBillToEdit?.billNo || sellingBillNo || previewBillNo,
+          doctorName,
+          invoiceDate,
+          itemCount: calculatedItems.length,
+          grandTotal: summary.grandTotal,
+          previousGrandTotal: isPublishedEdit ? (sellingBillToEdit?.summary?.grandTotal || 0) : null,
+          isPublishedEdit,
+          items: calculatedItems.map(i => ({
+            itemName: i.itemName,
+            batchNo: i.batchNo,
+            expiryDate: i.expiryDate,
+            quantity: i.quantity,
+            rate: i.rate || i.mrp,
+            mrp: i.mrp,
+            discount: i.discount,
+            cgstPercent: i.cgstPercent,
+            sgstPercent: i.sgstPercent,
+            amount: i.amount
+          })),
+          summary: summary
+        },
+        fieldDiffs: fieldDiffs,
+        reason: reason || (isPublishedEdit ? 'Authorized financial revision' : 'Authorized selling bill publish')
+      }).catch(err => console.error('Activity logging error:', err));
+
+      setShowPinModal(false);
       onClose();
 
-      if (andPrint && onPrint && savedBill) {
+      if (pendingAndPrintRef.current && onPrint && savedBill) {
         onPrint(savedBill);
       }
     } catch (err) {
-      setErrorMessage(err.message || 'Failed to save selling bill.');
+      console.error('Publishing selling bill failed:', err);
+      setErrorMessage(err.message || 'Failed to save selling bill. Verify connection and stock levels.');
     } finally {
       setIsSubmitting(false);
       setSubmitMode('');
+      pendingAndPrintRef.current = false;
     }
   };
 
@@ -937,16 +1103,24 @@ export default function AddSellingBillModal({
               
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div className="relative">
-                  <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-                    Doctor Name <span className="text-zinc-500">*</span>
+                  <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1 flex items-center justify-between">
+                    <span>Doctor Name <span className="text-zinc-500">*</span></span>
+                    {isPublishedEdit && (
+                      <span className="text-[10px] text-zinc-500 lowercase flex items-center gap-1">
+                        <Lock className="h-3 w-3 text-amber-500/80" />
+                        locked
+                      </span>
+                    )}
                   </label>
                   <input
                     ref={doctorNameInputRef}
                     type="text"
                     value={doctorName}
+                    disabled={isPublishedEdit}
                     onChange={(e) => handleDoctorInputChange(e.target.value)}
                     onKeyDown={handleDoctorKeyDown}
                     onFocus={() => {
+                      if (isPublishedEdit) return;
                       if (doctorName.trim().length > 0) {
                         const filtered = doctorsList.filter(d => d.name.toUpperCase().includes(doctorName.trim().toUpperCase()));
                         if (filtered.length > 0) {
@@ -962,7 +1136,11 @@ export default function AddSellingBillModal({
                     }, 200)}
                     required
                     placeholder="ENTER DOCTOR NAME"
-                    className="w-full bg-zinc-950 border border-zinc-800 focus:border-zinc-500 rounded-lg px-3 py-1.5 text-xs text-zinc-200 outline-none uppercase"
+                    className={`w-full border rounded-lg px-3 py-1.5 text-xs outline-none uppercase font-semibold ${
+                      isPublishedEdit
+                        ? 'bg-zinc-900/80 border-zinc-800 text-zinc-400 cursor-not-allowed'
+                        : 'bg-zinc-950 border-zinc-800 focus:border-zinc-500 text-zinc-200'
+                    }`}
                   />
                   {showDoctorDropdown && filteredDoctors.length > 0 && (
                     <div className="absolute left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-zinc-950 border border-zinc-800 rounded-lg shadow-xl z-50 divide-y divide-zinc-900 select-none">
@@ -1139,12 +1317,20 @@ export default function AddSellingBillModal({
                     const numQty = Number(rawItem.quantity);
                     const isZeroQty = rawItem.quantity !== '' && numQty <= 0;
                     const outOfStock = numQty > rawItem.availableQty;
+                    const isRowLocked = Boolean(isPublishedEdit && rawItem.isExistingItem);
 
                     return (
                       <tr key={index} className={`hover:bg-zinc-900/80 transition-colors ${outOfStock || isZeroQty ? 'bg-rose-500/5' : ''}`}>
                         {/* Serial No */}
                         <td className="p-2 text-center text-zinc-500 font-mono">
-                          {index + 1}
+                          {isRowLocked ? (
+                            <span className="inline-flex items-center gap-1 text-zinc-500" title="Item locked on published bill">
+                              <Lock className="h-3 w-3 text-amber-500/80" />
+                              <span>{index + 1}</span>
+                            </span>
+                          ) : (
+                            index + 1
+                          )}
                         </td>
 
                         {/* Medicine Name with Stock Autocomplete */}
@@ -1153,21 +1339,27 @@ export default function AddSellingBillModal({
                             <input
                               type="text"
                               value={rawItem.itemName}
+                              disabled={isRowLocked}
                               onChange={(e) => handleItemNameChange(index, e.target.value)}
                               onBlur={handleInputBlur}
                               onKeyDown={(e) => handleItemNameKeyDown(e, index)}
                               data-field="itemName"
                               required
-                              className="w-full bg-zinc-950 border border-zinc-800 focus:border-zinc-500 rounded px-2 py-1 pr-7 text-xs text-zinc-200 outline-none uppercase font-semibold"
+                              title={isRowLocked ? 'Medicine name cannot be changed on published bills' : undefined}
+                              className={`w-full border rounded px-2 py-1 pr-7 text-xs outline-none uppercase font-semibold ${
+                                isRowLocked
+                                  ? 'bg-zinc-900/80 border-zinc-800 text-zinc-400 cursor-not-allowed'
+                                  : 'bg-zinc-950 border-zinc-800 focus:border-zinc-500 text-zinc-200'
+                              }`}
                             />
-                            {isSearchLoading && activeRowIndex === index && (
+                            {!isRowLocked && isSearchLoading && activeRowIndex === index && (
                               <div className="absolute right-2 flex items-center justify-center pointer-events-none">
                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
                               </div>
                             )}
                           </div>
                           
-                          {activeRowIndex === index && suggestions.length > 0 && (
+                          {!isRowLocked && activeRowIndex === index && suggestions.length > 0 && (
                             <div className="absolute left-2 right-2 mt-1 max-h-48 overflow-y-auto bg-zinc-950 border border-zinc-800 rounded-lg shadow-xl z-50 divide-y divide-zinc-900 select-none">
                               {suggestions.map((stockItem, idx) => (
                                 <div
@@ -1202,16 +1394,22 @@ export default function AddSellingBillModal({
                             type="number"
                             min="1"
                             value={rawItem.quantity}
+                            disabled={isRowLocked}
+                            title={isRowLocked ? 'Quantity cannot be changed on published bills' : undefined}
                             onChange={(e) => handleItemChange(index, 'quantity', e.target.value)}
-                            className={`w-full bg-zinc-950 border rounded px-2 py-1 text-xs text-zinc-200 text-center font-mono outline-none ${
-                              outOfStock || isZeroQty ? 'border-rose-500 focus:border-rose-500 text-rose-300' : 'border-zinc-800 focus:border-zinc-500'
+                            className={`w-full border rounded px-2 py-1 text-xs text-center font-mono outline-none ${
+                              isRowLocked
+                                ? 'bg-zinc-900/80 border-zinc-800 text-zinc-400 cursor-not-allowed'
+                                : outOfStock || isZeroQty
+                                  ? 'bg-zinc-950 border-rose-500 focus:border-rose-500 text-rose-300'
+                                  : 'bg-zinc-950 border-zinc-800 focus:border-zinc-500 text-zinc-200'
                             }`}
                           />
-                          {isZeroQty ? (
+                          {!isRowLocked && isZeroQty ? (
                             <span className="block text-[9px] text-center mt-0.5 font-bold text-rose-450 animate-pulse">
                               must not be 0
                             </span>
-                          ) : rawItem.availableQty !== 9999 ? (
+                          ) : !isRowLocked && rawItem.availableQty !== 9999 ? (
                             <span className={`block text-[9px] text-center mt-0.5 font-bold ${outOfStock ? 'text-rose-450 animate-pulse' : 'text-zinc-550'}`}>
                               max: {rawItem.availableQty}
                             </span>
@@ -1223,8 +1421,14 @@ export default function AddSellingBillModal({
                           <input
                             type="text"
                             value={rawItem.batchNo}
+                            disabled={isRowLocked}
+                            title={isRowLocked ? 'Batch number cannot be changed on published bills' : undefined}
                             onChange={(e) => handleItemChange(index, 'batchNo', e.target.value)}
-                            className="w-full bg-zinc-950 border border-zinc-800 focus:border-zinc-500 rounded px-2 py-1 text-xs text-zinc-300 font-mono outline-none uppercase"
+                            className={`w-full border rounded px-2 py-1 text-xs font-mono outline-none uppercase ${
+                              isRowLocked
+                                ? 'bg-zinc-900/80 border-zinc-800 text-zinc-400 cursor-not-allowed'
+                                : 'bg-zinc-950 border-zinc-800 focus:border-zinc-500 text-zinc-300'
+                            }`}
                           />
                         </td>
 
@@ -1232,9 +1436,20 @@ export default function AddSellingBillModal({
                         <td className="p-2">
                           <input
                             type="text"
+                            placeholder="MM/YYYY"
+                            maxLength={7}
                             value={rawItem.expiryDate}
+                            disabled={isRowLocked}
+                            title={isRowLocked ? 'Expiry date cannot be changed on published bills' : undefined}
                             onChange={(e) => handleExpiryChange(index, e.target.value)}
-                            className="w-full bg-zinc-950 border border-zinc-800 focus:border-zinc-500 rounded px-2 py-1 text-xs text-zinc-300 text-center font-mono outline-none"
+                            onBlur={() => handleExpiryBlur(index)}
+                            className={`w-full border rounded px-2 py-1 text-xs text-center font-mono outline-none transition-colors ${
+                              isRowLocked
+                                ? 'bg-zinc-900/80 border-zinc-800 text-zinc-400 cursor-not-allowed'
+                                : rawItem.expiryDate && !isValidExpiryDate(rawItem.expiryDate)
+                                  ? 'bg-zinc-950 border-rose-500/80 focus:border-rose-500 text-rose-300'
+                                  : 'bg-zinc-950 border-zinc-800 focus:border-zinc-500 text-zinc-300'
+                            }`}
                           />
                         </td>
 
@@ -1274,7 +1489,7 @@ export default function AddSellingBillModal({
                         <td className="p-2">
                           <input
                             type="number"
-                            step="0.1;;"
+                            step="0.1"
                             min="0"
                             value={rawItem.cgstPercent}
                             onChange={(e) => handleItemChange(index, 'cgstPercent', e.target.value)}
@@ -1314,8 +1529,13 @@ export default function AddSellingBillModal({
                           <button
                             type="button"
                             onClick={() => handleRemoveItemRow(index)}
-                            disabled={items.length === 1}
-                            className="p-1 rounded text-zinc-500 hover:text-rose-450 hover:bg-rose-500/10 transition-colors disabled:opacity-30"
+                            disabled={isRowLocked || items.length === 1}
+                            title={isRowLocked ? 'Existing items cannot be deleted from published bills' : 'Delete product row'}
+                            className={`p-1 rounded transition-colors ${
+                              isRowLocked || items.length === 1
+                                ? 'opacity-20 cursor-not-allowed text-zinc-600'
+                                : 'text-zinc-500 hover:text-rose-450 hover:bg-rose-500/10'
+                            }`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1392,20 +1612,22 @@ export default function AddSellingBillModal({
 
         {/* Modal Footer */}
         <div className="px-6 py-4 border-t border-zinc-800 bg-zinc-900/60 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={(e) => handleSubmit(e, 'local')}
-            disabled={isSubmitting}
-            className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-850 text-zinc-350 border border-zinc-800 text-xs font-semibold px-4 py-2 rounded-lg transition-all disabled:opacity-50"
-            title="Save as a draft bill (doesn't adjust stock)"
-          >
-            {isSubmitting && submitMode === 'local' ? (
-              <Loader2 className="h-4 w-4 animate-spin text-zinc-450" />
-            ) : (
-              <HardDrive className="h-4 w-4 text-zinc-450" />
-            )}
-            <span>{isSubmitting && submitMode === 'local' ? 'Saving Draft...' : 'Save Draft'}</span>
-          </button>
+          {(!sellingBillToEdit || sellingBillToEdit.isDraft) ? (
+            <button
+              type="button"
+              onClick={(e) => handleSubmit(e, 'local')}
+              disabled={isSubmitting}
+              className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-850 text-zinc-350 border border-zinc-800 text-xs font-semibold px-4 py-2 rounded-lg transition-all disabled:opacity-50"
+              title="Save as a draft bill (doesn't adjust stock)"
+            >
+              {isSubmitting && submitMode === 'local' ? (
+                <Loader2 className="h-4 w-4 animate-spin text-zinc-450" />
+              ) : (
+                <HardDrive className="h-4 w-4 text-zinc-450" />
+              )}
+              <span>{isSubmitting && submitMode === 'local' ? 'Saving Draft...' : 'Save Draft'}</span>
+            </button>
+          ) : <div />}
 
           <div className="flex items-center gap-3">
             <button
@@ -1436,6 +1658,39 @@ export default function AddSellingBillModal({
         </div>
 
       </div>
+
+      {/* 2-Step Verification Modals */}
+      <SellingBillReviewModal
+        isOpen={showReviewModal}
+        onClose={() => setShowReviewModal(false)}
+        onConfirmPublish={handleReviewConfirmed}
+        sellingBillData={{
+          billNo: sellingBillToEdit ? sellingBillNo : previewBillNo,
+          doctorName,
+          invoiceDate,
+          items: calculatedItems,
+          summary
+        }}
+        isEditMode={isPublishedEdit}
+      />
+
+      <SecurityPinModal
+        isOpen={showPinModal}
+        onClose={() => setShowPinModal(false)}
+        onSuccess={handlePinSuccess}
+        actionTitle={isPublishedEdit ? 'Authorize Bill Revision' : 'Authorize Invoice Publish'}
+        actionDescription={
+          isPublishedEdit
+            ? 'Enter your 4-digit Security PIN to confirm adjustments to this doctor bill.'
+            : 'Enter your 4-digit Security PIN to verify this invoice and deduct items from live inventory.'
+        }
+        requireReason={false}
+        reasonPlaceholder={
+          isPublishedEdit
+            ? 'Reason for adjusting financial figures (optional)...'
+            : 'Reason for publishing invoice (optional)...'
+        }
+      />
     </div>
   );
 }

@@ -1,10 +1,41 @@
-import { useState, useEffect } from 'react';
-import { Settings, Save, ShieldAlert, Loader2, User, LogOut } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { 
+  Settings, 
+  Save, 
+  ShieldAlert, 
+  Loader2, 
+  User, 
+  LogOut, 
+  KeyRound, 
+  ShieldCheck, 
+  Check,
+  Lock,
+  AlertCircle
+} from 'lucide-react';
 import { useDialog } from '../context/DialogContext';
 import { useAuth } from '../context/AuthContext';
-import { fetchSellerDetailsFromFirestore, saveSellerDetailsToFirestore } from '../services/settingsService';
+import { 
+  fetchSellerDetailsFromFirestore, 
+  saveSellerDetailsToFirestore,
+  fetchSecuritySettings,
+  saveSecurityPin,
+  verifySecurityPin
+} from '../services/settingsService';
+import { recordSystemActivity } from '../services/systemAuditService';
 
 export default function SettingsPage() {
+  // Settings PIN Gate: require security PIN to enter Settings tab
+  const [isUnlocked, setIsUnlocked] = useState(() => {
+    return sessionStorage.getItem('settings_pin_unlocked') === 'true';
+  });
+  const [gatePin, setGatePin] = useState('');
+  const [gateError, setGateError] = useState('');
+  const [isGateVerifying, setIsGateVerifying] = useState(false);
+  const [isGateShaking, setIsGateShaking] = useState(false);
+  const [isGateFocused, setIsGateFocused] = useState(false);
+  const gatePinInputRef = useRef(null);
+
+  // Form states
   const [storeName, setStoreName] = useState('');
   const [address, setAddress] = useState('');
   const [gstin, setGstin] = useState('');
@@ -13,12 +44,70 @@ export default function SettingsPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [isFetching, setIsFetching] = useState(false);
 
+  // Security PIN states
+  const [currentPin, setCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [isPinSaving, setIsPinSaving] = useState(false);
+  const [hasCustomPin, setHasCustomPin] = useState(false);
+
   const { triggerAlert, triggerConfirm } = useDialog();
   const { currentUser, logout } = useAuth();
+
+  // Focus gate input when locked
+  useEffect(() => {
+    if (!isUnlocked) {
+      const timer = setTimeout(() => {
+        gatePinInputRef.current?.focus();
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [isUnlocked]);
+
+  const handleUnlockSettings = async (e) => {
+    if (e) e.preventDefault();
+    if (!gatePin || gatePin.length < 4) {
+      setGateError('Please enter at least 4 digits');
+      setIsGateShaking(true);
+      setTimeout(() => setIsGateShaking(false), 400);
+      gatePinInputRef.current?.focus();
+      return;
+    }
+
+    try {
+      setIsGateVerifying(true);
+      setGateError('');
+      const isValid = await verifySecurityPin(gatePin);
+      if (isValid) {
+        sessionStorage.setItem('settings_pin_unlocked', 'true');
+        setIsUnlocked(true);
+        setGatePin('');
+      } else {
+        setGateError('Incorrect PIN. Please try again.');
+        setIsGateShaking(true);
+        setTimeout(() => setIsGateShaking(false), 400);
+        setGatePin('');
+        gatePinInputRef.current?.focus();
+      }
+    } catch (err) {
+      console.error('Error verifying gate PIN:', err);
+      setGateError('Verification error. Check connection.');
+    } finally {
+      setIsGateVerifying(false);
+    }
+  };
+
+  const handleLockSettings = () => {
+    sessionStorage.removeItem('settings_pin_unlocked');
+    setIsUnlocked(false);
+    setGatePin('');
+    setGateError('');
+  };
 
   const handleLogoutFromSettings = async () => {
     const confirmed = await triggerConfirm('Sign Out', 'Are you sure you want to log out?', 'warning', 'Sign Out');
     if (confirmed) {
+      sessionStorage.removeItem('settings_pin_unlocked');
       logout();
     }
   };
@@ -57,6 +146,12 @@ export default function SettingsPage() {
             setContact('');
           }
         }
+
+        // 3. Fetch security PIN config
+        const sec = await fetchSecuritySettings();
+        if (sec) {
+          setHasCustomPin(Boolean(sec.hasCustomPin));
+        }
       } catch (err) {
         console.error('Error fetching settings:', err);
       } finally {
@@ -65,6 +160,60 @@ export default function SettingsPage() {
     }
     loadSettings();
   }, []);
+
+  const handleUpdatePin = async (e) => {
+    e.preventDefault();
+
+    if (!currentPin || currentPin.length < 4) {
+      triggerAlert('Current PIN Required', 'Please enter your previous/current Security PIN.', 'warning');
+      return;
+    }
+
+    if (!newPin || newPin.length < 4) {
+      triggerAlert('Invalid New PIN', 'New Security PIN must be at least 4 digits.', 'warning');
+      return;
+    }
+
+    if (newPin !== confirmPin) {
+      triggerAlert('PIN Mismatch', 'The New PIN and Confirm New PIN do not match. Please re-enter.', 'warning');
+      return;
+    }
+
+    try {
+      setIsPinSaving(true);
+
+      // 1. Verify previous PIN first
+      const isPreviousValid = await verifySecurityPin(currentPin);
+      if (!isPreviousValid) {
+        triggerAlert('Incorrect Previous PIN', 'The previous Security PIN you entered is incorrect. Please try again.', 'danger');
+        return;
+      }
+
+      // 2. Save new PIN
+      await saveSecurityPin(newPin);
+      setHasCustomPin(true);
+      setCurrentPin('');
+      setNewPin('');
+      setConfirmPin('');
+      await recordSystemActivity({
+        actionType: 'SECURITY_PIN_CHANGE',
+        targetCollection: 'settings',
+        targetDocId: 'security_config',
+        reason: 'User verified previous PIN and updated administrative security PIN'
+      }).catch(err => console.warn('Activity logging warning:', err));
+
+      triggerAlert(
+        'PIN Updated',
+        'Security PIN updated successfully! The new PIN is now active across all operations.',
+        'success'
+      );
+    } catch (err) {
+      console.error('Failed to update PIN:', err);
+      triggerAlert('Error Updating PIN', err.message || 'Failed to update PIN. Check connection.', 'danger');
+    } finally {
+      setIsPinSaving(false);
+    }
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -102,16 +251,131 @@ export default function SettingsPage() {
     }
   };
 
+  if (!isUnlocked) {
+    const slotCount = gatePin.length > 4 ? 6 : 4;
+    const slots = Array.from({ length: slotCount });
+
+    return (
+      <div className="min-h-[75vh] flex items-center justify-center p-4">
+        <div 
+          className={`bg-zinc-950 border border-zinc-800/90 w-full max-w-[360px] rounded-3xl p-6 sm:p-7 shadow-2xl relative transition-transform ${
+            isGateShaking ? 'animate-shake' : ''
+          }`}
+        >
+          {/* Header Icon & Title */}
+          <div className="flex flex-col items-center text-center mb-6">
+            <div className="h-12 w-12 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-200 mb-3.5 shadow-sm">
+              <Lock className="h-5 w-5 text-zinc-300" />
+            </div>
+            <h3 className="text-base font-bold text-zinc-100 tracking-tight">
+              Settings Protected
+            </h3>
+            <p className="text-xs text-zinc-400 mt-1 max-w-[280px] leading-relaxed">
+              Enter your Security PIN to access store settings and administrative configuration.
+            </p>
+          </div>
+
+          <form onSubmit={handleUnlockSettings} className="space-y-4">
+            <div className="relative">
+              {/* Visual Slots */}
+              <div 
+                className="flex justify-center items-center gap-2.5 cursor-pointer py-1"
+                onClick={() => gatePinInputRef.current?.focus()}
+              >
+                {slots.map((_, idx) => {
+                  const isFilled = gatePin.length > idx;
+                  const isCurrent = gatePin.length === idx && isGateFocused;
+
+                  return (
+                    <div
+                      key={idx}
+                      className={`w-11 h-13 rounded-xl flex items-center justify-center font-mono text-xl transition-all duration-150 border ${
+                        isCurrent
+                          ? 'border-zinc-400 bg-zinc-900 ring-2 ring-zinc-500/20 shadow-md scale-105'
+                          : isFilled
+                            ? 'border-zinc-750 bg-zinc-900 text-zinc-100'
+                            : 'border-zinc-800/80 bg-zinc-950/60 text-zinc-700'
+                      }`}
+                    >
+                      {isFilled ? (
+                        <span className="w-2.5 h-2.5 rounded-full bg-zinc-100 shadow-sm" />
+                      ) : (
+                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-800" />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Hidden Input Layer */}
+              <input
+                ref={gatePinInputRef}
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={gatePin}
+                onChange={(e) => {
+                  setGatePin(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (gateError) setGateError('');
+                }}
+                onFocus={() => setIsGateFocused(true)}
+                onBlur={() => setIsGateFocused(false)}
+                className="absolute inset-0 opacity-0 w-full h-full cursor-pointer"
+                autoComplete="off"
+              />
+            </div>
+
+            {/* Error Message */}
+            {gateError && (
+              <div className="flex items-center justify-center gap-1.5 text-rose-400 text-xs bg-rose-500/10 border border-rose-500/20 py-2 px-3 rounded-xl">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{gateError}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isGateVerifying || gatePin.length < 4}
+              className="w-full py-2.5 rounded-xl text-xs font-bold bg-zinc-100 hover:bg-white text-zinc-950 transition-all shadow-sm active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 cursor-pointer mt-2"
+            >
+              {isGateVerifying ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-950" />
+                  <span>Checking...</span>
+                </>
+              ) : (
+                <span>Unlock Settings</span>
+              )}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="p-4 sm:p-6 max-w-2xl mx-auto space-y-6">
-      <div>
-        <h2 className="text-xl font-bold text-zinc-100 tracking-tight flex items-center gap-2">
-          <Settings className="h-5 w-5 text-zinc-400" />
-          System Settings
-        </h2>
-        <p className="text-xs text-zinc-400 mt-1">
-          Configure business details, pharmaceutical profile, tax settings, and system preferences.
-        </p>
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-xl font-bold text-zinc-100 tracking-tight flex items-center gap-2">
+            <Settings className="h-5 w-5 text-zinc-400" />
+            System Settings
+          </h2>
+          <p className="text-xs text-zinc-400 mt-1">
+            Configure business details, pharmaceutical profile, tax settings, and security.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleLockSettings}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-400 hover:text-zinc-200 bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 transition-colors cursor-pointer"
+          title="Lock Settings"
+        >
+          <Lock className="h-3.5 w-3.5" />
+          <span>Lock</span>
+        </button>
       </div>
 
       {isFetching ? (
@@ -225,6 +489,105 @@ export default function SettingsPage() {
           </div>
         </form>
       )}
+
+      {/* Security PIN Protection Section */}
+      <div className="bg-zinc-900/60 border border-zinc-800 rounded-xl p-6 space-y-4 shadow-xl">
+        <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-zinc-100 flex items-center gap-2">
+                <span>Security PIN Protection</span>
+                {hasCustomPin ? (
+                  <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded font-mono">
+                    Custom PIN Active
+                  </span>
+                ) : (
+                  <span className="text-[10px] bg-zinc-800 text-zinc-400 border border-zinc-700 px-2 py-0.5 rounded font-mono">
+                    Default PIN (1234)
+                  </span>
+                )}
+              </h4>
+              <p className="text-[11px] text-zinc-500">
+                Required to publish bills to inventory, edit published financial figures, and delete invoices.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleUpdatePin} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                Previous / Current PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={currentPin}
+                onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                New Security PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                Confirm New PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+              <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" />
+              PIN is salted and hashed securely before storing.
+            </span>
+            <button
+              type="submit"
+              disabled={isPinSaving || !currentPin || currentPin.length < 4 || !newPin || newPin.length < 4}
+              className="flex items-center gap-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-200 text-xs font-semibold px-4 py-2 rounded-lg border border-zinc-700 transition-all disabled:opacity-40 cursor-pointer"
+            >
+              {isPinSaving ? (
+                <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
+              ) : (
+                <Check className="h-4 w-4 text-emerald-400" />
+              )}
+              <span>{isPinSaving ? 'Updating PIN...' : 'Update Security PIN'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
 
       {/* Account Section */}
       <div className="bg-zinc-900/60 border border-zinc-800 rounded-xl p-6 shadow-xl">

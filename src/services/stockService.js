@@ -5,15 +5,20 @@ import {
   query,
   serverTimestamp,
   onSnapshot,
-  writeBatch
+  runTransaction
 } from 'firebase/firestore';
-import { db } from '../config/firebase';
+import { db, auth } from '../config/firebase';
 import { StockItem } from '../models/stockItemModel';
+import {
+  normalizeStockKey,
+  resolveStockDocRef,
+  recordStockLedgerEntry
+} from './stockLedgerService';
 
 const COLLECTION_NAME = 'stock';
 
 /**
- * Fetch all stock items from Firestore
+ * Fetch all stock items from Firestore sorted by medicine name
  */
 export async function fetchStockItemsFromFirestore() {
   try {
@@ -61,25 +66,36 @@ export function subscribeStockItems(onUpdate) {
 }
 
 /**
- * Add a collection bill's items to stock atomically using writeBatch
+ * Helper to group bill items by normalized composite key
  */
-export async function addBillToStock(collectionBill) {
-  const batch = writeBatch(db);
-
-  // Group items by unique composite key in case the bill has duplicate entries for the same batch
-  const groupedItems = new Map();
-  for (const item of (collectionBill.items || [])) {
+function groupBillItems(items = []) {
+  const grouped = new Map();
+  for (const item of items) {
     const medName = (item.itemName || '').trim();
     const batchNo = (item.batchNo || '').trim();
     const expiry = (item.expiryDate || '').trim();
-    const key = `${medName.toUpperCase()}__${batchNo.toUpperCase()}__${expiry}`;
+    if (!medName) continue;
 
-    if (!groupedItems.has(key)) {
-      groupedItems.set(key, { ...item, quantity: Number(item.quantity) || 0 });
+    const key = normalizeStockKey(medName, batchNo, expiry);
+    const qty = Number(item.quantity) || 0;
+
+    if (!grouped.has(key)) {
+      grouped.set(key, {
+        itemName: medName,
+        batchNo,
+        expiryDate: expiry,
+        quantity: qty,
+        mrp: item.mrp || 0,
+        nettRate: item.nettRate || item.purchaseRate || 0,
+        doctorRate: item.doctorRate || 0,
+        doctorDisc: item.doctorDisc || 0,
+        discount: item.discount || 0,
+        cgstPercent: item.cgstPercent || 0,
+        sgstPercent: item.sgstPercent || 0
+      });
     } else {
-      const existing = groupedItems.get(key);
-      existing.quantity += Number(item.quantity) || 0;
-      // Use latest prices
+      const existing = grouped.get(key);
+      existing.quantity += qty;
       existing.mrp = item.mrp;
       existing.nettRate = item.nettRate;
       existing.doctorRate = item.doctorRate;
@@ -89,164 +105,340 @@ export async function addBillToStock(collectionBill) {
       existing.sgstPercent = item.sgstPercent;
     }
   }
-
-  // Pre-fetch all current stock for accurate batch preparation
-  const allStockSnap = await getDocs(collection(db, COLLECTION_NAME));
-  const allStockDocs = allStockSnap.docs;
-
-  for (const item of groupedItems.values()) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
-    const expiry = (item.expiryDate || '').trim();
-
-    const existingDoc = allStockDocs.find(d => {
-      const data = d.data();
-      return (
-        (data.medicineName || '').trim().toUpperCase() === medName &&
-        (data.batchNo || '').trim().toUpperCase() === batchNo &&
-        (data.expiryDate || '').trim() === expiry
-      );
-    });
-
-    if (existingDoc) {
-      const stockData = existingDoc.data();
-      const existingItem = StockItem.fromJson({ id: existingDoc.id, ...stockData });
-      
-      const newReceivedQty = existingItem.receivedQuantity + item.quantity;
-      const newAvailableQty = existingItem.availableQuantity + item.quantity;
-
-      const updatedItem = new StockItem({
-        id: existingItem.id,
-        medicineName: existingItem.medicineName || item.itemName,
-        batchNo: existingItem.batchNo || item.batchNo,
-        expiryDate: existingItem.expiryDate || item.expiryDate,
-        supplierName: collectionBill.supplierName,
-        mrp: item.mrp,
-        purchaseRate: item.nettRate,
-        doctorRate: item.doctorRate,
-        doctorDisc: item.doctorDisc,
-        discount: item.discount,
-        cgstPercent: item.cgstPercent,
-        sgstPercent: item.sgstPercent,
-        receivedQuantity: newReceivedQty,
-        availableQuantity: newAvailableQty,
-        createdAt: existingItem.createdAt,
-        updatedAt: serverTimestamp()
-      });
-
-      const payload = updatedItem.toJson();
-      delete payload.createdAt;
-      batch.update(doc(db, COLLECTION_NAME, existingItem.id), payload);
-    } else {
-      const newDocRef = doc(collection(db, COLLECTION_NAME));
-      const newItem = new StockItem({
-        id: newDocRef.id,
-        medicineName: item.itemName,
-        batchNo: item.batchNo,
-        expiryDate: item.expiryDate,
-        supplierName: collectionBill.supplierName,
-        mrp: item.mrp,
-        purchaseRate: item.nettRate,
-        doctorRate: item.doctorRate,
-        doctorDisc: item.doctorDisc,
-        discount: item.discount,
-        cgstPercent: item.cgstPercent,
-        sgstPercent: item.sgstPercent,
-        receivedQuantity: item.quantity,
-        availableQuantity: item.quantity,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
-      batch.set(newDocRef, newItem.toJson());
-    }
-  }
-
-  // Mark bill as added to stock within the exact same atomic batch!
-  if (collectionBill.id) {
-    batch.update(doc(db, 'collection_bill', collectionBill.id), {
-      addedToStock: true
-    });
-  }
-
-  await batch.commit();
+  return grouped;
 }
 
 /**
- * Remove a collection bill's items from stock atomically using writeBatch
+ * Add a collection bill's items to stock concurrency-safe using Firestore runTransaction.
+ * Idempotency check: if bill was already marked addedToStock, does not duplicate.
+ * Accepts optional extraTxOps to bundle bill document creation/update into the exact same transaction.
  */
-export async function removeBillFromStock(collectionBill) {
-  const batch = writeBatch(db);
-  let hasChanges = false;
-
-  const groupedItems = new Map();
-  for (const item of (collectionBill.items || [])) {
-    const medName = (item.itemName || '').trim();
-    const batchNo = (item.batchNo || '').trim();
-    const expiry = (item.expiryDate || '').trim();
-    const key = `${medName.toUpperCase()}__${batchNo.toUpperCase()}__${expiry}`;
-
-    if (!groupedItems.has(key)) {
-      groupedItems.set(key, { ...item, quantity: Number(item.quantity) || 0 });
-    } else {
-      groupedItems.get(key).quantity += Number(item.quantity) || 0;
+export async function addBillToStock(collectionBill, extraTxOps = null) {
+  if (!collectionBill || !collectionBill.items || collectionBill.items.length === 0) {
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      await runTransaction(db, async (tx) => { extraTxOps(tx); });
     }
+    return;
   }
 
-  const allStockSnap = await getDocs(collection(db, COLLECTION_NAME));
-  const allStockDocs = allStockSnap.docs;
+  const groupedItems = groupBillItems(collectionBill.items);
+  if (groupedItems.size === 0) {
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      await runTransaction(db, async (tx) => { extraTxOps(tx); });
+    }
+    return;
+  }
 
-  for (const item of groupedItems.values()) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
-    const expiry = (item.expiryDate || '').trim();
+  // Resolve target DocumentReference for each grouped item directly (no full collection scan)
+  const itemRefMap = new Map();
+  for (const [key, item] of groupedItems.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
 
-    const existingDoc = allStockDocs.find(d => {
-      const data = d.data();
-      return (
-        (data.medicineName || '').trim().toUpperCase() === medName &&
-        (data.batchNo || '').trim().toUpperCase() === batchNo &&
-        (data.expiryDate || '').trim() === expiry
-      );
-    });
+  const billDocRef = collectionBill.id ? doc(db, 'collection_bill', collectionBill.id) : null;
 
-    if (existingDoc) {
-      const stockData = existingDoc.data();
-      const existingItem = StockItem.fromJson({ id: existingDoc.id, ...stockData });
-      
-      const newReceivedQty = Math.max(0, existingItem.receivedQuantity - item.quantity);
-      const newAvailableQty = Math.max(0, existingItem.availableQuantity - item.quantity);
-
-      if (newReceivedQty <= 0 && newAvailableQty <= 0) {
-        batch.delete(doc(db, COLLECTION_NAME, existingItem.id));
-      } else {
-        const updatedItem = new StockItem({
-          id: existingItem.id,
-          medicineName: existingItem.medicineName,
-          batchNo: existingItem.batchNo,
-          expiryDate: existingItem.expiryDate,
-          supplierName: existingItem.supplierName,
-          mrp: existingItem.mrp,
-          purchaseRate: existingItem.purchaseRate,
-          doctorRate: existingItem.doctorRate,
-          doctorDisc: existingItem.doctorDisc,
-          discount: existingItem.discount,
-          cgstPercent: existingItem.cgstPercent,
-          sgstPercent: existingItem.sgstPercent,
-          receivedQuantity: newReceivedQty,
-          availableQuantity: newAvailableQty,
-          createdAt: existingItem.createdAt,
-          updatedAt: serverTimestamp()
-        });
-
-        const payload = updatedItem.toJson();
-        delete payload.createdAt;
-        batch.update(doc(db, COLLECTION_NAME, existingItem.id), payload);
+  await runTransaction(db, async (transaction) => {
+    // If bill already exists and no extraTxOps is provided, verify idempotency inside the transaction
+    if (billDocRef) {
+      const billSnap = await transaction.get(billDocRef);
+      if (billSnap.exists()) {
+        const billData = billSnap.data();
+        if (billData.addedToStock && !extraTxOps) {
+          console.warn(`Collection bill ${collectionBill.billNo} is already marked addedToStock. Skipping to prevent duplicate stock.`);
+          return;
+        }
       }
-      hasChanges = true;
     }
+
+    // Read all target stock documents in parallel inside the transaction
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    // Execute atomic mutations for each item
+    for (const [key, item] of groupedItems.entries()) {
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      let currentReceived = 0;
+      let currentAvailable = 0;
+      let existingData = {};
+
+      if (snap && snap.exists()) {
+        existingData = snap.data();
+        currentReceived = Number(existingData.receivedQuantity) || 0;
+        currentAvailable = Number(existingData.availableQuantity) || 0;
+      }
+
+      const newReceivedQty = currentReceived + item.quantity;
+      const newAvailableQty = currentAvailable + item.quantity;
+
+      const updatedPayload = {
+        medicineName: existingData.medicineName || item.itemName.trim().toUpperCase(),
+        batchNo: existingData.batchNo || item.batchNo.trim().toUpperCase(),
+        expiryDate: existingData.expiryDate || item.expiryDate.trim(),
+        supplierName: collectionBill.supplierName || existingData.supplierName || '',
+        mrp: Number(item.mrp) || existingData.mrp || 0,
+        purchaseRate: Number(item.nettRate) || existingData.purchaseRate || 0,
+        doctorRate: Number(item.doctorRate) || existingData.doctorRate || 0,
+        doctorDisc: Number(item.doctorDisc) || existingData.doctorDisc || 0,
+        discount: Number(item.discount) || existingData.discount || 0,
+        cgstPercent: Number(item.cgstPercent) || existingData.cgstPercent || 0,
+        sgstPercent: Number(item.sgstPercent) || existingData.sgstPercent || 0,
+        receivedQuantity: newReceivedQty,
+        availableQuantity: newAvailableQty,
+        updatedAt: serverTimestamp(),
+        lastModifiedBy: auth.currentUser?.email || 'System'
+      };
+
+      if (!snap || !snap.exists()) {
+        updatedPayload.createdAt = serverTimestamp();
+        transaction.set(docRef, updatedPayload);
+      } else {
+        transaction.update(docRef, updatedPayload);
+      }
+
+      // Record immutable ledger entry
+      recordStockLedgerEntry(transaction, {
+        stockDocId: docRef.id,
+        medicineName: item.itemName,
+        batchNo: item.batchNo,
+        expiryDate: item.expiryDate,
+        qtyDelta: item.quantity,
+        balanceBefore: currentAvailable,
+        balanceAfter: newAvailableQty,
+        actionType: 'PURCHASE_ADD',
+        billId: collectionBill.id || '',
+        billNo: collectionBill.billNo || '',
+        notes: `Supplier: ${collectionBill.supplierName || 'Unknown'}`
+      });
+    }
+
+    // Execute extra operations (e.g. creating/updating the bill doc) in the exact same transaction
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    } else if (billDocRef) {
+      // Mark bill as addedToStock inside the same transaction
+      transaction.update(billDocRef, {
+        addedToStock: true,
+        updatedAt: serverTimestamp()
+      });
+    }
+  });
+}
+
+/**
+ * Remove a collection bill's items from stock atomically using runTransaction (used when deleting a bill or reverting to draft)
+ * Accepts optional extraTxOps to bundle bill document deletion/update into the exact same transaction.
+ */
+export async function removeBillFromStock(collectionBill, extraTxOps = null) {
+  if (!collectionBill || !collectionBill.items || collectionBill.items.length === 0) {
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      await runTransaction(db, async (tx) => { extraTxOps(tx); });
+    }
+    return;
   }
 
-  if (hasChanges) {
-    await batch.commit();
+  const groupedItems = groupBillItems(collectionBill.items);
+  if (groupedItems.size === 0) {
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      await runTransaction(db, async (tx) => { extraTxOps(tx); });
+    }
+    return;
   }
+
+  // Resolve target DocumentReference for each grouped item directly (no full collection scan)
+  const itemRefMap = new Map();
+  for (const [key, item] of groupedItems.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
+
+  await runTransaction(db, async (transaction) => {
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    for (const [key, item] of groupedItems.entries()) {
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      if (snap && snap.exists()) {
+        const data = snap.data();
+        const currentReceived = Number(data.receivedQuantity) || 0;
+        const currentAvailable = Number(data.availableQuantity) || 0;
+
+        const newReceivedQty = Math.max(0, currentReceived - item.quantity);
+        const newAvailableQty = Math.max(0, currentAvailable - item.quantity);
+
+        // Only delete the stock doc if both received and available are completely 0
+        if (newReceivedQty <= 0 && newAvailableQty <= 0) {
+          transaction.delete(docRef);
+        } else {
+          transaction.update(docRef, {
+            receivedQuantity: newReceivedQty,
+            availableQuantity: newAvailableQty,
+            updatedAt: serverTimestamp(),
+            lastModifiedBy: auth.currentUser?.email || 'System'
+          });
+        }
+
+        recordStockLedgerEntry(transaction, {
+          stockDocId: docRef.id,
+          medicineName: item.itemName,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          qtyDelta: -item.quantity,
+          balanceBefore: currentAvailable,
+          balanceAfter: newAvailableQty,
+          actionType: 'PURCHASE_DELETE',
+          billId: collectionBill.id || '',
+          billNo: collectionBill.billNo || '',
+          notes: `Deleted Collection Bill: ${collectionBill.billNo || ''}`
+        });
+      }
+    }
+
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    }
+  });
+}
+
+/**
+ * Apply the exact net difference (delta) when updating a collection bill.
+ * CRITICAL FIX: Never deletes the stock document or erases existing sales!
+ * If an item was unchanged, delta is 0 and stock is completely untouched.
+ */
+export async function applyCollectionBillDelta(oldBill, newBill, extraTxOps = null) {
+  const oldGrouped = groupBillItems(oldBill?.items || []);
+  const newGrouped = groupBillItems(newBill?.items || []);
+
+  // Collect all unique item keys across old and new bill
+  const allKeys = new Set([...oldGrouped.keys(), ...newGrouped.keys()]);
+
+  // Compute quantity delta for each unique key: delta = newQty - oldQty
+  const deltaMap = new Map();
+  for (const key of allKeys) {
+    const oldItem = oldGrouped.get(key);
+    const newItem = newGrouped.get(key);
+
+    const oldQty = oldItem ? oldItem.quantity : 0;
+    const newQty = newItem ? newItem.quantity : 0;
+    const delta = newQty - oldQty;
+
+    const baseItem = newItem || oldItem;
+    deltaMap.set(key, {
+      ...baseItem,
+      delta,
+      oldQty,
+      newQty
+    });
+  }
+
+  // Resolve target DocumentReference for each grouped item directly (no full collection scan)
+  const itemRefMap = new Map();
+  for (const [key, item] of deltaMap.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
+
+  await runTransaction(db, async (transaction) => {
+    // Read all target stock documents in transaction
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    for (const [key, itemInfo] of deltaMap.entries()) {
+      const { delta, itemName, batchNo, expiryDate, mrp, nettRate, doctorRate, doctorDisc, discount, cgstPercent, sgstPercent } = itemInfo;
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      let currentReceived = 0;
+      let currentAvailable = 0;
+      let existingData = {};
+
+      if (snap && snap.exists()) {
+        existingData = snap.data();
+        currentReceived = Number(existingData.receivedQuantity) || 0;
+        currentAvailable = Number(existingData.availableQuantity) || 0;
+      }
+
+      // If delta === 0, stock quantities do NOT change (prevents sales erasure!)
+      // But we still update prices or metadata if provided
+      const newReceivedQty = Math.max(0, currentReceived + delta);
+      const newAvailableQty = Math.max(0, currentAvailable + delta);
+
+      if (snap && snap.exists()) {
+        // If received and available both reach 0 because items were removed, delete
+        if (newReceivedQty <= 0 && newAvailableQty <= 0 && itemInfo.newQty === 0) {
+          transaction.delete(docRef);
+        } else {
+          transaction.update(docRef, {
+            receivedQuantity: newReceivedQty,
+            availableQuantity: newAvailableQty,
+            mrp: Number(mrp) || existingData.mrp || 0,
+            purchaseRate: Number(nettRate) || existingData.purchaseRate || 0,
+            doctorRate: Number(doctorRate) || existingData.doctorRate || 0,
+            doctorDisc: Number(doctorDisc) || existingData.doctorDisc || 0,
+            discount: Number(discount) || existingData.discount || 0,
+            cgstPercent: Number(cgstPercent) || existingData.cgstPercent || 0,
+            sgstPercent: Number(sgstPercent) || existingData.sgstPercent || 0,
+            supplierName: newBill.supplierName || existingData.supplierName || '',
+            updatedAt: serverTimestamp(),
+            lastModifiedBy: auth.currentUser?.email || 'System'
+          });
+        }
+      } else if (itemInfo.newQty > 0) {
+        // New item added in updated bill
+        transaction.set(docRef, {
+          medicineName: itemName.trim().toUpperCase(),
+          batchNo: batchNo.trim().toUpperCase(),
+          expiryDate: expiryDate.trim(),
+          supplierName: newBill.supplierName || '',
+          mrp: Number(mrp) || 0,
+          purchaseRate: Number(nettRate) || 0,
+          doctorRate: Number(doctorRate) || 0,
+          doctorDisc: Number(doctorDisc) || 0,
+          discount: Number(discount) || 0,
+          cgstPercent: Number(cgstPercent) || 0,
+          sgstPercent: Number(sgstPercent) || 0,
+          receivedQuantity: itemInfo.newQty,
+          availableQuantity: itemInfo.newQty,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          lastModifiedBy: auth.currentUser?.email || 'System'
+        });
+      }
+
+      // Record audit ledger if delta was applied
+      if (delta !== 0) {
+        recordStockLedgerEntry(transaction, {
+          stockDocId: docRef.id,
+          medicineName: itemName,
+          batchNo: batchNo,
+          expiryDate: expiryDate,
+          qtyDelta: delta,
+          balanceBefore: currentAvailable,
+          balanceAfter: newAvailableQty,
+          actionType: 'PURCHASE_EDIT',
+          billId: newBill.id || oldBill.id || '',
+          billNo: newBill.billNo || oldBill.billNo || '',
+          notes: `Collection Bill Edit (delta: ${delta > 0 ? '+' + delta : delta})`
+        });
+      }
+    }
+
+    // Execute any additional operations (like updating the collection bill doc) within the same transaction
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    }
+  });
 }

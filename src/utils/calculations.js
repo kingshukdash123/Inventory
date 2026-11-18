@@ -130,6 +130,7 @@ export function formatDate(dateInput) {
 }
 
 export function calculateSellingLineItem(item) {
+  if (!item) return {};
   const quantity = Number(item.quantity) || 0;
   const mrp = Number(item.mrp) || 0;
   const discountPercent = Number(item.discount) || 0; // UI label Disc
@@ -147,6 +148,7 @@ export function calculateSellingLineItem(item) {
   const amount = quantity * nettRate;
 
   return {
+    ...item,
     itemName: item.itemName || '',
     quantity,
     batchNo: item.batchNo || '',
@@ -170,12 +172,18 @@ export function calculateSellingBillSummary(items = [], fixedDiscount = 0) {
     const item = calculateSellingLineItem(rawItem);
     acc.totalItems += 1;
     acc.totalQuantity += item.quantity;
+    acc.totalTaxable += item.quantity * item.rate;
+    acc.totalCgst += item.quantity * item.cgstAmount;
+    acc.totalSgst += item.quantity * item.sgstAmount;
     acc.totalGst += item.quantity * (item.cgstAmount + item.sgstAmount);
     acc.totalAmount += item.amount;
     return acc;
   }, {
     totalItems: 0,
     totalQuantity: 0,
+    totalTaxable: 0,
+    totalCgst: 0,
+    totalSgst: 0,
     totalGst: 0,
     totalAmount: 0,
     fixedDiscount: fd,
@@ -186,6 +194,9 @@ export function calculateSellingBillSummary(items = [], fixedDiscount = 0) {
   summary.grandTotal = Math.max(0, summary.totalAmount - fd);
   
   // Format to standard decimals
+  summary.totalTaxable = Number(summary.totalTaxable.toFixed(2));
+  summary.totalCgst = Number(summary.totalCgst.toFixed(2));
+  summary.totalSgst = Number(summary.totalSgst.toFixed(2));
   summary.totalGst = Number(summary.totalGst.toFixed(2));
   summary.totalAmount = Number(summary.totalAmount.toFixed(2));
   summary.fixedDiscount = Number(fd.toFixed(2));
@@ -378,5 +389,101 @@ export function compareExpiryAsc(a, b) {
   }
   return (a?.batchNo || '').localeCompare(b?.batchNo || '');
 }
+
+/**
+ * Validate that an expiry date string strictly matches the MM/YYYY format
+ * with valid month (01-12) and 4-digit year (2000-2099).
+ */
+export function isValidExpiryDate(expiryStr) {
+  if (!expiryStr || typeof expiryStr !== 'string') return false;
+  const str = expiryStr.trim();
+  const match = str.match(/^(0[1-9]|1[0-2])\/(\d{4})$/);
+  if (!match) return false;
+  const year = parseInt(match[2], 10);
+  return year >= 2000 && year <= 2099;
+}
+
+/**
+ * Format user input for medicine expiry date (MM/YYYY).
+ * Handles typing digits, auto-prefixing single-digit month > 1 with 0,
+ * automatically inserting '/' after MM, and capping length at 7 chars.
+ */
+export function formatExpiryInput(value, prevValue = '') {
+  if (!value && value !== '0') return '';
+
+  // If user is deleting text
+  if (prevValue && value.length < prevValue.length) {
+    if (prevValue.endsWith('/') && value.length === 2) {
+      return value.slice(0, 1);
+    }
+    return value;
+  }
+
+  // Keep only digits
+  const digits = value.replace(/\D/g, '');
+  if (!digits) return '';
+
+  // Single digit typing
+  if (digits.length === 1) {
+    const d = parseInt(digits, 10);
+    // If user types 2-9 as the first character, auto-format to 0X/
+    if (d >= 2) {
+      return `0${d}/`;
+    }
+    return digits;
+  }
+
+  // 2 or more digits: format month
+  let month = parseInt(digits.slice(0, 2), 10);
+  if (month === 0) month = 1;
+  if (month > 12) month = 12;
+  const formattedMonth = String(month).padStart(2, '0');
+
+  if (digits.length === 2) {
+    return `${formattedMonth}/`;
+  }
+
+  // MM/YYYY (up to 4 digits for year)
+  const year = digits.slice(2, 6);
+  return `${formattedMonth}/${year}`;
+}
+
+/**
+ * Auto-expands 2-digit years or single-digit months to standard MM/YYYY on blur.
+ * E.g. "05/28" -> "05/2028", "5/26" -> "05/2026", "11/2027" -> "11/2027".
+ */
+export function normalizeExpiryOnBlur(value) {
+  if (!value || typeof value !== 'string') return value || '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  // Already standard MM/YYYY
+  if (/^(0[1-9]|1[0-2])\/\d{4}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Check for M/YY or MM/YY
+  const shortMatch = trimmed.match(/^(\d{1,2})[/-](\d{2})$/);
+  if (shortMatch) {
+    let month = parseInt(shortMatch[1], 10);
+    if (month < 1) month = 1;
+    if (month > 12) month = 12;
+    const year = 2000 + parseInt(shortMatch[2], 10);
+    return `${String(month).padStart(2, '0')}/${year}`;
+  }
+
+  // Check for M/YYYY
+  const singleMonthMatch = trimmed.match(/^(\d{1})[/-](\d{4})$/);
+  if (singleMonthMatch) {
+    const month = parseInt(singleMonthMatch[1], 10);
+    const year = parseInt(singleMonthMatch[2], 10);
+    if (month >= 1 && month <= 9 && year >= 2000 && year <= 2099) {
+      return `0${month}/${year}`;
+    }
+  }
+
+  return trimmed;
+}
+
 
 

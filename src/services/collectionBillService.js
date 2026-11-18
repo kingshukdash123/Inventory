@@ -1,6 +1,6 @@
 import {
   collection,
-  addDoc,
+  setDoc,
   getDocs,
   getDoc,
   updateDoc,
@@ -13,7 +13,7 @@ import {
 import { db } from '../config/firebase';
 import { calculateBillSummary, calculateLineItem } from '../utils/calculations';
 import { CollectionBill } from '../models/collectionBillModel';
-import { addBillToStock, removeBillFromStock } from './stockService';
+import { addBillToStock, removeBillFromStock, applyCollectionBillDelta } from './stockService';
 
 const COLLECTION_NAME = 'collection_bill';
 
@@ -28,7 +28,10 @@ export async function addCollectionBillToFirestore(collectionBillData) {
   const summary = calculateBillSummary(formattedItems);
   const isDraft = !!collectionBillData.isDraft;
 
+  const billDocRef = doc(collection(db, COLLECTION_NAME));
+
   const collectionBill = new CollectionBill({
+    id: billDocRef.id,
     billNo: collectionBillData.billNo || `INV-${Date.now().toString().slice(-6)}`,
     supplierName: collectionBillData.supplierName || 'Unknown Supplier',
     invoiceDate: collectionBillData.invoiceDate || new Date().toISOString().split('T')[0],
@@ -37,20 +40,21 @@ export async function addCollectionBillToFirestore(collectionBillData) {
     summary: summary,
     createdAt: serverTimestamp(),
     isDraft: isDraft,
-    addedToStock: false
+    addedToStock: !isDraft
   });
 
-  // Push to Firestore using toJson
-  const docRef = await addDoc(collection(db, COLLECTION_NAME), collectionBill.toJson());
-  collectionBill.id = docRef.id;
-
   if (!isDraft) {
-    await addBillToStock(collectionBill);
-    collectionBill.addedToStock = true;
+    // Atomically commit bill creation and stock addition in the same transaction
+    await addBillToStock(collectionBill, (transaction) => {
+      transaction.set(billDocRef, collectionBill.toJson());
+    });
+  } else {
+    collectionBill.addedToStock = false;
+    await setDoc(billDocRef, collectionBill.toJson());
   }
 
   return CollectionBill.fromJson({
-    id: docRef.id,
+    id: billDocRef.id,
     ...collectionBill.toJson(),
     createdAt: new Date().toISOString()
   });
@@ -61,6 +65,14 @@ export async function updateCollectionBillInFirestore(collectionBillId, collecti
   const summary = calculateBillSummary(formattedItems);
   const isDraft = !!collectionBillData.isDraft;
 
+  const docRef = doc(db, COLLECTION_NAME, collectionBillId);
+  const oldDocSnap = await getDoc(docRef);
+
+  let oldBill = null;
+  if (oldDocSnap.exists()) {
+    oldBill = CollectionBill.fromJson({ id: collectionBillId, ...oldDocSnap.data() });
+  }
+
   const collectionBill = new CollectionBill({
     id: collectionBillId,
     billNo: collectionBillData.billNo,
@@ -70,31 +82,41 @@ export async function updateCollectionBillInFirestore(collectionBillId, collecti
     items: formattedItems,
     summary: summary,
     isDraft: isDraft,
-    addedToStock: false // Will be set below if not draft
+    addedToStock: isDraft ? false : (oldBill?.addedToStock || true)
   });
 
-  const docRef = doc(db, COLLECTION_NAME, collectionBillId);
-
-  // Revert old stock if the original bill was already synced
-  const oldDocSnap = await getDoc(docRef);
-  if (oldDocSnap.exists()) {
-    const oldData = oldDocSnap.data();
-    if (oldData.addedToStock) {
-      const oldBill = CollectionBill.fromJson({ id: collectionBillId, ...oldData });
-      await removeBillFromStock(oldBill);
-    }
-  }
-
-  if (!isDraft) {
-    await addBillToStock(collectionBill);
-    collectionBill.addedToStock = true;
-  }
-
-  // Build clean payload for update
   const payload = collectionBill.toJson();
-  delete payload.createdAt; // Prevent overwriting original createdAt on update
+  delete payload.createdAt;
 
-  await updateDoc(docRef, payload);
+  // Case 1: Was draft, now publishing to stock
+  // Atomically update bill doc and increment stock in the exact same transaction
+  if (oldBill && oldBill.isDraft && !isDraft) {
+    collectionBill.addedToStock = true;
+    payload.addedToStock = true;
+    await addBillToStock(collectionBill, (transaction) => {
+      transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+    });
+  }
+  // Case 2: Was published, now saving changes (concurrency-safe delta application)
+  else if (oldBill && !oldBill.isDraft && oldBill.addedToStock && !isDraft) {
+    collectionBill.addedToStock = true;
+    payload.addedToStock = true;
+    await applyCollectionBillDelta(oldBill, collectionBill, (transaction) => {
+      transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+    });
+  }
+  // Case 3: Was published, now reverting to draft (remove from stock atomically)
+  else if (oldBill && !oldBill.isDraft && oldBill.addedToStock && isDraft) {
+    payload.addedToStock = false;
+    await removeBillFromStock(oldBill, (transaction) => {
+      transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+    });
+  }
+  // Case 4: Was draft and stays draft
+  else {
+    payload.addedToStock = false;
+    await updateDoc(docRef, { ...payload, updatedAt: serverTimestamp() });
+  }
 
   return CollectionBill.fromJson({
     id: collectionBillId,
@@ -121,17 +143,17 @@ export async function publishDraftCollectionBillToFirestore(draftCollectionBill)
     items: formattedItems,
     summary: summary,
     isDraft: false,
-    addedToStock: false // Will be set below
+    addedToStock: true
   });
 
-  // Add to stock
-  await addBillToStock(publishedCollectionBill);
-  publishedCollectionBill.addedToStock = true;
-
   const payload = publishedCollectionBill.toJson();
-  delete payload.createdAt; // Prevent overwriting original createdAt on update
+  delete payload.createdAt;
+  payload.addedToStock = true;
 
-  await updateDoc(docRef, payload);
+  // Atomically commit bill status update AND add items to stock in one transaction
+  await addBillToStock(publishedCollectionBill, (transaction) => {
+    transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+  });
 
   return CollectionBill.fromJson({
     id: draftCollectionBill.id,
@@ -216,12 +238,16 @@ export async function deleteCollectionBillFromFirestore(collectionBillId) {
     const docSnap = await getDoc(docRef);
     if (docSnap.exists()) {
       const data = docSnap.data();
-      if (data.addedToStock) {
+      if (!data.isDraft && data.addedToStock) {
         const bill = CollectionBill.fromJson({ id: docSnap.id, ...data });
-        await removeBillFromStock(bill);
+        // Atomically remove stock and delete bill doc in the exact same transaction
+        await removeBillFromStock(bill, (transaction) => {
+          transaction.delete(docRef);
+        });
+      } else {
+        await deleteDoc(docRef);
       }
     }
-    await deleteDoc(docRef);
     return true;
   } catch (error) {
     console.error('Error deleting collection bill from Firestore:', error);

@@ -70,6 +70,9 @@ export class SellingBillSummary {
     constructor({
         totalItems = 0,
         totalQuantity = 0,
+        totalTaxable = 0,
+        totalCgst = 0,
+        totalSgst = 0,
         totalGst = 0,
         totalAmount = 0, // total nett amount of bill items
         fixedDiscount = 0,
@@ -77,6 +80,9 @@ export class SellingBillSummary {
     } = {}) {
         this.totalItems = Number(totalItems) || 0;
         this.totalQuantity = Number(totalQuantity) || 0;
+        this.totalTaxable = Number(totalTaxable) || 0;
+        this.totalCgst = Number(totalCgst) || 0;
+        this.totalSgst = Number(totalSgst) || 0;
         this.totalGst = Number(totalGst) || 0;
         this.totalAmount = Number(totalAmount) || 0;
         this.fixedDiscount = Number(fixedDiscount) || 0;
@@ -91,7 +97,10 @@ export class SellingBillSummary {
         return new SellingBillSummary({
             totalItems: json.totalItems || 0,
             totalQuantity: json.totalQuantity || 0,
-            totalGst: json.totalGst || 0,
+            totalTaxable: Number(json.totalTaxable) || 0,
+            totalCgst: Number(json.totalCgst) || 0,
+            totalSgst: Number(json.totalSgst) || 0,
+            totalGst: Number(json.totalGst) || 0,
             totalAmount: totalAmount,
             fixedDiscount: fixedDiscount,
             grandTotal: grandTotal,
@@ -102,6 +111,9 @@ export class SellingBillSummary {
         return {
             totalItems: this.totalItems,
             totalQuantity: this.totalQuantity,
+            totalTaxable: this.totalTaxable,
+            totalCgst: this.totalCgst,
+            totalSgst: this.totalSgst,
             totalGst: this.totalGst,
             totalAmount: this.totalAmount,
             fixedDiscount: this.fixedDiscount,
@@ -161,7 +173,7 @@ export class SellingBill {
             summary: SellingBillSummary.fromJson(json.summary || {}),
             createdAt: json.createdAt?.toDate?.() || json.createdAt || "",
             isDraft: json.isDraft || false,
-            stockSynced: json.stockSynced || false,
+            stockSynced: json.stockSynced !== undefined ? Boolean(json.stockSynced) : !json.isDraft,
         });
     }
 

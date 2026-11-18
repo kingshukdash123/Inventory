@@ -65,7 +65,7 @@ function AppContent() {
         <main className="flex-1 overflow-y-auto">
           <Routes>
             {/* Default Route: Dashboard */}
-            <Route path="/" element={<DashboardPage />} />
+            <Route path="/" element={<DashboardPage searchQuery={searchQuery} />} />
 
             {/* Medicine Collection Page */}
             <Route path="/collection_bill" element={<CollectionPage searchQuery={searchQuery} />} />

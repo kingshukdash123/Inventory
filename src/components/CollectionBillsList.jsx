@@ -389,13 +389,15 @@ export default function CollectionBillsList({
                           >
                             <Eye className="h-4 w-4" />
                           </button>
-                          <button
-                            onClick={() => onEditCollectionBill(collectionBill, collectionBillMode === 'draft')}
-                            className="p-1.5 rounded-md hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors"
-                            title="Edit Bill / Add Items"
-                          >
-                            <Edit3 className="h-4 w-4" />
-                          </button>
+                          {collectionBillMode === 'draft' && (
+                            <button
+                              onClick={() => onEditCollectionBill(collectionBill, true)}
+                              className="p-1.5 rounded-md hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100 transition-colors"
+                              title="Edit Draft Bill / Add Items"
+                            >
+                              <Edit3 className="h-4 w-4" />
+                            </button>
+                          )}
                           {collectionBillMode === 'draft' && (
                             <button
                               onClick={() => onPublishDraftCollectionBill(collectionBill)}

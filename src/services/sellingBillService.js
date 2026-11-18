@@ -9,138 +9,351 @@ import {
   query,
   serverTimestamp,
   onSnapshot,
-  writeBatch
+  runTransaction
 } from 'firebase/firestore';
-import { db } from '../config/firebase';
+import { db, auth } from '../config/firebase';
 import { calculateSellingBillSummary, calculateSellingLineItem } from '../utils/calculations';
 import { SellingBill } from '../models/sellingBillModel';
-import { getOrCreateDoctorByName, adjustDoctorBalances } from './doctorService';
+import { getOrCreateDoctorByName } from './doctorService';
 import { getNextDoctorBillNumber } from './billSequenceService';
+import {
+  normalizeStockKey,
+  resolveStockDocRef,
+  recordStockLedgerEntry
+} from './stockLedgerService';
 
 const COLLECTION_NAME = 'selling_bill';
-const STOCK_COLLECTION = 'stock';
+const DOCTOR_COLLECTION = 'doctors';
 
 /**
- * Sync selling bill items to decrement from available stock using atomic batch
- * Optionally accepts an extraBatchOps callback to bundle bill doc operations into the same commit.
+ * Helper to read doctor document snapshots inside an active transaction (READ phase)
  */
-export async function deductBillFromStock(sellingBill, extraBatchOps = null) {
-  const batch = writeBatch(db);
-  let hasUpdates = false;
-
-  if (extraBatchOps && typeof extraBatchOps === 'function') {
-    extraBatchOps(batch);
-    hasUpdates = true;
-  }
-
-  // Group line items in case bill has multiple rows for the same medicine and batch
-  const groupedItems = new Map();
-  for (const item of (sellingBill.items || [])) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
-    const expiry = (item.expiryDate || '').trim();
-    const key = `${medName}__${batchNo}__${expiry}`;
-    if (!groupedItems.has(key)) {
-      groupedItems.set(key, { ...item, quantity: Number(item.quantity) || 0 });
-    } else {
-      groupedItems.get(key).quantity += Number(item.quantity) || 0;
+async function readDoctorSnapshots(transaction, docAdjList = []) {
+  const map = new Map();
+  for (const adj of docAdjList) {
+    if (adj && adj.doctorId && !map.has(adj.doctorId)) {
+      const doctorDocRef = doc(db, DOCTOR_COLLECTION, adj.doctorId);
+      const snap = await transaction.get(doctorDocRef);
+      map.set(adj.doctorId, { ref: doctorDocRef, snap });
     }
   }
+  return map;
+}
 
-  const allStockSnap = await getDocs(collection(db, STOCK_COLLECTION));
-  const allStockDocs = allStockSnap.docs;
+/**
+ * Helper to update doctor balances inside an active transaction (WRITE phase)
+ */
+function applyDoctorAdjustmentsInTx(transaction, docAdjList = [], doctorSnapMap = new Map()) {
+  const aggregated = new Map();
+  for (const adj of docAdjList) {
+    if (!adj || !adj.doctorId) continue;
+    const existing = aggregated.get(adj.doctorId) || { purchasedDiff: 0, paidDiff: 0 };
+    existing.purchasedDiff += Number(adj.purchasedDiff) || 0;
+    existing.paidDiff += Number(adj.paidDiff) || 0;
+    aggregated.set(adj.doctorId, existing);
+  }
 
-  for (const item of groupedItems.values()) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
-    const expiry = (item.expiryDate || '').trim();
+  for (const [docId, diffs] of aggregated.entries()) {
+    const entry = doctorSnapMap.get(docId);
+    if (entry && entry.snap && entry.snap.exists()) {
+      const data = entry.snap.data();
+      const currentPurchased = Number(data.purchasedAmount || 0);
+      const currentPaid = Number(data.paidAmount || 0);
+      const newPurchased = Number((currentPurchased + diffs.purchasedDiff).toFixed(2));
+      const newPaid = Number((currentPaid + diffs.paidDiff).toFixed(2));
+      const newDue = Number((newPurchased - newPaid).toFixed(2));
 
-    const targetDoc = allStockDocs.find((d) => {
-      const data = d.data();
-      return (
-        (data.medicineName || '').trim().toUpperCase() === medName &&
-        (data.batchNo || '').trim().toUpperCase() === batchNo &&
-        (!expiry || (data.expiryDate || '').trim() === expiry)
-      );
-    });
-
-    if (targetDoc) {
-      const currentAvailable = Number(targetDoc.data().availableQuantity) || 0;
-      const newAvailable = Math.max(0, currentAvailable - item.quantity);
-      batch.update(doc(db, STOCK_COLLECTION, targetDoc.id), {
-        availableQuantity: newAvailable,
+      transaction.update(entry.ref, {
+        purchasedAmount: newPurchased,
+        paidAmount: newPaid,
+        dueAmount: newDue,
         updatedAt: serverTimestamp()
       });
-      hasUpdates = true;
     }
-  }
-
-  if (hasUpdates) {
-    await batch.commit();
   }
 }
 
 /**
- * Revert stock decrement (add sold items back to stock) using atomic batch
- * Optionally accepts an extraBatchOps callback to bundle bill doc operations into the same commit.
+ * Helper to group line items in a selling bill by unique composite key
  */
-export async function addBillBackToStock(sellingBill, extraBatchOps = null) {
-  const batch = writeBatch(db);
-  let hasUpdates = false;
-
-  if (extraBatchOps && typeof extraBatchOps === 'function') {
-    extraBatchOps(batch);
-    hasUpdates = true;
-  }
-
-  const groupedItems = new Map();
-  for (const item of (sellingBill.items || [])) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
+function groupSellingItems(items = []) {
+  const grouped = new Map();
+  for (const item of items) {
+    const medName = (item.itemName || '').trim();
+    const batchNo = (item.batchNo || '').trim();
     const expiry = (item.expiryDate || '').trim();
-    const key = `${medName}__${batchNo}__${expiry}`;
-    if (!groupedItems.has(key)) {
-      groupedItems.set(key, { ...item, quantity: Number(item.quantity) || 0 });
-    } else {
-      groupedItems.get(key).quantity += Number(item.quantity) || 0;
-    }
-  }
+    if (!medName) continue;
 
-  const allStockSnap = await getDocs(collection(db, STOCK_COLLECTION));
-  const allStockDocs = allStockSnap.docs;
+    const key = normalizeStockKey(medName, batchNo, expiry);
+    const qty = Number(item.quantity) || 0;
 
-  for (const item of groupedItems.values()) {
-    const medName = (item.itemName || '').trim().toUpperCase();
-    const batchNo = (item.batchNo || '').trim().toUpperCase();
-    const expiry = (item.expiryDate || '').trim();
-
-    const targetDoc = allStockDocs.find((d) => {
-      const data = d.data();
-      return (
-        (data.medicineName || '').trim().toUpperCase() === medName &&
-        (data.batchNo || '').trim().toUpperCase() === batchNo &&
-        (!expiry || (data.expiryDate || '').trim() === expiry)
-      );
-    });
-
-    if (targetDoc) {
-      const currentAvailable = Number(targetDoc.data().availableQuantity) || 0;
-      const newAvailable = currentAvailable + item.quantity;
-      batch.update(doc(db, STOCK_COLLECTION, targetDoc.id), {
-        availableQuantity: newAvailable,
-        updatedAt: serverTimestamp()
+    if (!grouped.has(key)) {
+      grouped.set(key, {
+        itemName: medName,
+        batchNo,
+        expiryDate: expiry,
+        quantity: qty
       });
-      hasUpdates = true;
+    } else {
+      grouped.get(key).quantity += qty;
     }
   }
+  return grouped;
+}
 
-  if (hasUpdates) {
-    await batch.commit();
+/**
+ * Sync selling bill items to decrement from available stock concurrency-safe using Firestore runTransaction.
+ * Optionally bundles extraTxOps (e.g. saving the bill doc) and doctor balance updates into the exact same atomic transaction.
+ */
+export async function deductBillFromStock(sellingBill, extraTxOps = null, doctorAdjustments = []) {
+  const groupedItems = groupSellingItems(sellingBill.items);
+  const docAdjList = Array.isArray(doctorAdjustments) ? doctorAdjustments : (doctorAdjustments ? [doctorAdjustments] : []);
+
+  if (groupedItems.size === 0) {
+    await runTransaction(db, async (tx) => {
+      const doctorSnapMap = await readDoctorSnapshots(tx, docAdjList);
+      if (extraTxOps && typeof extraTxOps === 'function') {
+        extraTxOps(tx);
+      }
+      applyDoctorAdjustmentsInTx(tx, docAdjList, doctorSnapMap);
+    });
+    return;
   }
+
+  const itemRefMap = new Map();
+  for (const [key, item] of groupedItems.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
+
+  await runTransaction(db, async (transaction) => {
+    // 1. READ PHASE: Read all stock docs AND doctor docs BEFORE any writes
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    const doctorSnapMap = await readDoctorSnapshots(transaction, docAdjList);
+
+    // 2. WRITE PHASE: Perform deductions
+    for (const [key, item] of groupedItems.entries()) {
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      if (snap && snap.exists()) {
+        const data = snap.data();
+        const currentAvailable = Number(data.availableQuantity) || 0;
+        const newAvailable = Math.max(0, currentAvailable - item.quantity);
+
+        transaction.update(docRef, {
+          availableQuantity: newAvailable,
+          updatedAt: serverTimestamp(),
+          lastModifiedBy: auth.currentUser?.email || 'System'
+        });
+
+        recordStockLedgerEntry(transaction, {
+          stockDocId: docRef.id,
+          medicineName: item.itemName,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          qtyDelta: -item.quantity,
+          balanceBefore: currentAvailable,
+          balanceAfter: newAvailable,
+          actionType: 'SALE_DEDUCT',
+          billId: sellingBill.id || '',
+          billNo: sellingBill.billNo || '',
+          notes: `Sold to Dr. ${sellingBill.doctorName || 'Unknown'}`
+        });
+      } else {
+        console.warn(`Stock document not found for medicine "${item.itemName}" Batch "${item.batchNo}" during sale.`);
+      }
+    }
+
+    // 3. Execute extra operations (e.g. creating the bill doc) in the exact same transaction
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    }
+
+    // 4. Update doctor balance in the exact same transaction
+    applyDoctorAdjustmentsInTx(transaction, docAdjList, doctorSnapMap);
+  });
+}
+
+/**
+ * Revert stock decrement (add sold items back to stock) concurrency-safe using Firestore runTransaction.
+ * Optionally bundles extraTxOps (e.g. deleting the bill doc) and doctor balance updates into the exact same atomic transaction.
+ */
+export async function addBillBackToStock(sellingBill, extraTxOps = null, doctorAdjustments = []) {
+  const groupedItems = groupSellingItems(sellingBill.items);
+  const docAdjList = Array.isArray(doctorAdjustments) ? doctorAdjustments : (doctorAdjustments ? [doctorAdjustments] : []);
+
+  if (groupedItems.size === 0) {
+    await runTransaction(db, async (tx) => {
+      const doctorSnapMap = await readDoctorSnapshots(tx, docAdjList);
+      if (extraTxOps && typeof extraTxOps === 'function') {
+        extraTxOps(tx);
+      }
+      applyDoctorAdjustmentsInTx(tx, docAdjList, doctorSnapMap);
+    });
+    return;
+  }
+
+  const itemRefMap = new Map();
+  for (const [key, item] of groupedItems.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
+
+  await runTransaction(db, async (transaction) => {
+    // 1. READ PHASE: Read stock docs and doctor docs
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    const doctorSnapMap = await readDoctorSnapshots(transaction, docAdjList);
+
+    // 2. WRITE PHASE: Revert stock
+    for (const [key, item] of groupedItems.entries()) {
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      if (snap && snap.exists()) {
+        const data = snap.data();
+        const currentAvailable = Number(data.availableQuantity) || 0;
+        const newAvailable = currentAvailable + item.quantity;
+
+        transaction.update(docRef, {
+          availableQuantity: newAvailable,
+          updatedAt: serverTimestamp(),
+          lastModifiedBy: auth.currentUser?.email || 'System'
+        });
+
+        recordStockLedgerEntry(transaction, {
+          stockDocId: docRef.id,
+          medicineName: item.itemName,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          qtyDelta: item.quantity,
+          balanceBefore: currentAvailable,
+          balanceAfter: newAvailable,
+          actionType: 'SALE_DELETE',
+          billId: sellingBill.id || '',
+          billNo: sellingBill.billNo || '',
+          notes: `Reverted Doctor Selling Bill: ${sellingBill.billNo || ''}`
+        });
+      }
+    }
+
+    // 3. Execute extra operations (e.g. deleting the bill doc)
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    }
+
+    // 4. Update doctor balance in the exact same transaction
+    applyDoctorAdjustmentsInTx(transaction, docAdjList, doctorSnapMap);
+  });
+}
+
+/**
+ * Apply the net difference (delta) when updating an existing selling bill.
+ * CRITICAL FIX: Does not blindly remove and re-add. Computes exact differences per medicine.
+ * Bundles extraTxOps and doctor balance updates into the exact same atomic transaction.
+ */
+export async function applySellingBillDelta(oldBill, newBill, extraTxOps = null, doctorAdjustments = []) {
+  const oldGrouped = groupSellingItems(oldBill?.items || []);
+  const newGrouped = groupSellingItems(newBill?.items || []);
+  const docAdjList = Array.isArray(doctorAdjustments) ? doctorAdjustments : (doctorAdjustments ? [doctorAdjustments] : []);
+
+  const allKeys = new Set([...oldGrouped.keys(), ...newGrouped.keys()]);
+
+  // Compute quantity delta for each unique key:
+  // soldChange = newSoldQty - oldSoldQty
+  // stockDelta = -soldChange = oldSoldQty - newSoldQty
+  const deltaMap = new Map();
+  for (const key of allKeys) {
+    const oldItem = oldGrouped.get(key);
+    const newItem = newGrouped.get(key);
+
+    const oldQty = oldItem ? oldItem.quantity : 0;
+    const newQty = newItem ? newItem.quantity : 0;
+    const soldChange = newQty - oldQty;
+    const stockDelta = -soldChange; // If sold 2 more (+2), stock changes by -2
+
+    const baseItem = newItem || oldItem;
+    deltaMap.set(key, {
+      ...baseItem,
+      soldChange,
+      stockDelta,
+      oldQty,
+      newQty
+    });
+  }
+
+  const itemRefMap = new Map();
+  for (const [key, item] of deltaMap.entries()) {
+    const docRef = await resolveStockDocRef(item.itemName, item.batchNo, item.expiryDate);
+    itemRefMap.set(key, docRef);
+  }
+
+  await runTransaction(db, async (transaction) => {
+    // 1. READ PHASE: Read stock docs and doctor docs
+    const targetDocSnapMap = new Map();
+    for (const [key, docRef] of itemRefMap.entries()) {
+      const snap = await transaction.get(docRef);
+      targetDocSnapMap.set(key, snap);
+    }
+
+    const doctorSnapMap = await readDoctorSnapshots(transaction, docAdjList);
+
+    // 2. WRITE PHASE: Apply stock adjustments
+    for (const [key, itemInfo] of deltaMap.entries()) {
+      const { stockDelta, itemName, batchNo, expiryDate } = itemInfo;
+      const docRef = itemRefMap.get(key);
+      const snap = targetDocSnapMap.get(key);
+
+      if (snap && snap.exists()) {
+        const data = snap.data();
+        const currentAvailable = Number(data.availableQuantity) || 0;
+        const newAvailable = Math.max(0, currentAvailable + stockDelta);
+
+        if (stockDelta !== 0) {
+          transaction.update(docRef, {
+            availableQuantity: newAvailable,
+            updatedAt: serverTimestamp(),
+            lastModifiedBy: auth.currentUser?.email || 'System'
+          });
+
+          recordStockLedgerEntry(transaction, {
+            stockDocId: docRef.id,
+            medicineName: itemName,
+            batchNo: batchNo,
+            expiryDate: expiryDate,
+            qtyDelta: stockDelta,
+            balanceBefore: currentAvailable,
+            balanceAfter: newAvailable,
+            actionType: 'SALE_EDIT',
+            billId: newBill.id || oldBill.id || '',
+            billNo: newBill.billNo || oldBill.billNo || '',
+            notes: `Selling Bill Edit (stock adjustment: ${stockDelta > 0 ? '+' + stockDelta : stockDelta})`
+          });
+        }
+      }
+    }
+
+    // 3. Execute extra operations (e.g. updating the bill doc)
+    if (extraTxOps && typeof extraTxOps === 'function') {
+      extraTxOps(transaction);
+    }
+
+    // 4. Update doctor balance in the exact same transaction
+    applyDoctorAdjustmentsInTx(transaction, docAdjList, doctorSnapMap);
+  });
 }
 
 export async function addSellingBillToFirestore(sellingBillData) {
-  // Get or create doctor by name
   let doctor = null;
   if (sellingBillData.doctorName) {
     doctor = await getOrCreateDoctorByName(
@@ -169,7 +382,6 @@ export async function addSellingBillToFirestore(sellingBillData) {
 
   const billDocRef = doc(collection(db, COLLECTION_NAME));
 
-  // Determine sequential bill number (starting at 1001)
   let assignedBillNo = sellingBillData.billNo ? String(sellingBillData.billNo).trim() : '';
   if (!assignedBillNo || assignedBillNo.startsWith('#') || assignedBillNo.toUpperCase() === 'AUTO') {
     assignedBillNo = await getNextDoctorBillNumber();
@@ -190,20 +402,21 @@ export async function addSellingBillToFirestore(sellingBillData) {
     summary: summary,
     createdAt: serverTimestamp(),
     isDraft: isDraft,
-    stockSynced: false
+    stockSynced: !isDraft
   });
 
   if (!isDraft) {
-    sellingBill.stockSynced = true;
-    // Commit the selling bill document and all stock deductions in the exact same atomic writeBatch
-    await deductBillFromStock(sellingBill, (batch) => {
-      batch.set(billDocRef, sellingBill.toJson());
-    });
+    const billNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
+    const doctorAdjustments = doctorId ? [{ doctorId, purchasedDiff: billNet, paidDiff: 0 }] : [];
 
-    if (doctorId) {
-      const billNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
-      await adjustDoctorBalances(doctorId, billNet, 0);
-    }
+    // Commit selling bill document creation, stock deduction, and doctor balance update in a single atomic transaction
+    await deductBillFromStock(
+      sellingBill,
+      (transaction) => {
+        transaction.set(billDocRef, sellingBill.toJson());
+      },
+      doctorAdjustments
+    );
   } else {
     await setDoc(billDocRef, sellingBill.toJson());
   }
@@ -226,7 +439,6 @@ export async function updateSellingBillInFirestore(sellingBillId, sellingBillDat
     oldBill = SellingBill.fromJson({ id: sellingBillId, ...oldDocSnap.data() });
   }
 
-  // Get doctor details
   const doctor = await getOrCreateDoctorByName(
     sellingBillData.doctorName,
     sellingBillData.doctorPhone,
@@ -263,36 +475,79 @@ export async function updateSellingBillInFirestore(sellingBillId, sellingBillDat
     items: formattedItems,
     summary: summary,
     isDraft: isDraft,
-    stockSynced: false
+    stockSynced: isDraft ? false : (oldBill?.stockSynced || true)
   });
-
-  // Revert old published bill stock & doctor totals
-  if (oldBill && !oldBill.isDraft && oldBill.stockSynced) {
-    await addBillBackToStock(oldBill);
-    if (oldBill.doctorId) {
-      const oldBillNet = Math.max(0, oldBill.summary.totalAmount - (oldBill.summary.fixedDiscount || 0));
-      await adjustDoctorBalances(oldBill.doctorId, -oldBillNet, 0);
-    }
-  }
 
   const payload = sellingBill.toJson();
   delete payload.createdAt;
 
-  // Apply new published bill stock & doctor totals
-  if (!isDraft) {
+  // Case 1: Was draft, now publishing
+  if (oldBill && oldBill.isDraft && !isDraft) {
     sellingBill.stockSynced = true;
     payload.stockSynced = true;
-    // Commit stock deduction and bill doc update in the same atomic writeBatch
-    await deductBillFromStock(sellingBill, (batch) => {
-      batch.update(docRef, payload);
-    });
+    const billNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
+    const doctorAdjustments = doctorId ? [{ doctorId, purchasedDiff: billNet, paidDiff: 0 }] : [];
 
-    if (doctorId) {
-      const newBillNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
-      await adjustDoctorBalances(doctorId, newBillNet, 0);
+    await deductBillFromStock(
+      sellingBill,
+      (transaction) => {
+        transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+      },
+      doctorAdjustments
+    );
+  }
+  // Case 2: Was published, updating changes (concurrency-safe delta application!)
+  else if (oldBill && !oldBill.isDraft && oldBill.stockSynced && !isDraft) {
+    sellingBill.stockSynced = true;
+    payload.stockSynced = true;
+
+    // Adjust doctor balance by the net delta
+    const oldBillNet = Math.max(0, oldBill.summary.totalAmount - (oldBill.summary.fixedDiscount || 0));
+    const newBillNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
+    const doctorBalanceDelta = newBillNet - oldBillNet;
+
+    const doctorAdjustments = [];
+    if (oldBill.doctorId === doctorId) {
+      if (doctorId && doctorBalanceDelta !== 0) {
+        doctorAdjustments.push({ doctorId, purchasedDiff: doctorBalanceDelta, paidDiff: 0 });
+      }
+    } else {
+      // Doctor was changed
+      if (oldBill.doctorId) {
+        doctorAdjustments.push({ doctorId: oldBill.doctorId, purchasedDiff: -oldBillNet, paidDiff: 0 });
+      }
+      if (doctorId) {
+        doctorAdjustments.push({ doctorId, purchasedDiff: newBillNet, paidDiff: 0 });
+      }
     }
-  } else {
-    await updateDoc(docRef, payload);
+
+    await applySellingBillDelta(
+      oldBill,
+      sellingBill,
+      (transaction) => {
+        transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+      },
+      doctorAdjustments
+    );
+  }
+  // Case 3: Was published, now reverting to draft (restore stock)
+  else if (oldBill && !oldBill.isDraft && oldBill.stockSynced && isDraft) {
+    payload.stockSynced = false;
+    const oldBillNet = Math.max(0, oldBill.summary.totalAmount - (oldBill.summary.fixedDiscount || 0));
+    const doctorAdjustments = oldBill.doctorId ? [{ doctorId: oldBill.doctorId, purchasedDiff: -oldBillNet, paidDiff: 0 }] : [];
+
+    await addBillBackToStock(
+      oldBill,
+      (transaction) => {
+        transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+      },
+      doctorAdjustments
+    );
+  }
+  // Case 4: Was draft and stays draft
+  else {
+    payload.stockSynced = false;
+    await updateDoc(docRef, { ...payload, updatedAt: serverTimestamp() });
   }
 
   return SellingBill.fromJson({
@@ -305,7 +560,6 @@ export async function updateSellingBillInFirestore(sellingBillId, sellingBillDat
 export async function publishDraftSellingBillToFirestore(draftSellingBill) {
   const docRef = doc(db, COLLECTION_NAME, draftSellingBill.id);
 
-  // Fetch doctor details
   const doctor = await getOrCreateDoctorByName(
     draftSellingBill.doctorName,
     draftSellingBill.doctorPhone,
@@ -348,15 +602,17 @@ export async function publishDraftSellingBillToFirestore(draftSellingBill) {
   const payload = publishedBill.toJson();
   delete payload.createdAt;
 
-  // Commit published status update and stock deduction together atomically
-  await deductBillFromStock(publishedBill, (batch) => {
-    batch.update(docRef, payload);
-  });
+  const billNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
+  const doctorAdjustments = doctorId ? [{ doctorId, purchasedDiff: billNet, paidDiff: 0 }] : [];
 
-  if (doctorId) {
-    const billNet = Math.max(0, summary.totalAmount - (summary.fixedDiscount || 0));
-    await adjustDoctorBalances(doctorId, billNet, 0);
-  }
+  // Commit published status update, stock deduction, and doctor balance update together atomically
+  await deductBillFromStock(
+    publishedBill,
+    (transaction) => {
+      transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+    },
+    doctorAdjustments
+  );
 
   return SellingBill.fromJson({
     id: draftSellingBill.id,
@@ -443,15 +699,17 @@ export async function deleteSellingBillFromFirestore(sellingBillId) {
       const oldBill = SellingBill.fromJson({ id: docSnap.id, ...data });
 
       if (!oldBill.isDraft && oldBill.stockSynced) {
-        // Stock replenishment and bill deletion in the exact same atomic writeBatch
-        await addBillBackToStock(oldBill, (batch) => {
-          batch.delete(docRef);
-        });
+        const oldBillNet = Math.max(0, oldBill.summary.totalAmount - (oldBill.summary.fixedDiscount || 0));
+        const doctorAdjustments = oldBill.doctorId ? [{ doctorId: oldBill.doctorId, purchasedDiff: -oldBillNet, paidDiff: 0 }] : [];
 
-        if (oldBill.doctorId) {
-          const oldBillNet = Math.max(0, oldBill.summary.totalAmount - (oldBill.summary.fixedDiscount || 0));
-          await adjustDoctorBalances(oldBill.doctorId, -oldBillNet, 0);
-        }
+        // Stock replenishment, bill deletion, and doctor balance reversal in the exact same atomic transaction
+        await addBillBackToStock(
+          oldBill,
+          (transaction) => {
+            transaction.delete(docRef);
+          },
+          doctorAdjustments
+        );
       } else {
         await deleteDoc(docRef);
       }
