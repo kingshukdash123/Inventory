@@ -1,13 +1,39 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Package, DollarSign, Layers, ShieldAlert, RefreshCw, Calendar, Percent, Building2, ChevronDown, X, AlertTriangle } from 'lucide-react';
-import { fetchStockItemsFromFirestore, subscribeStockItems } from '../services/stockService';
+import { 
+  Package, 
+  DollarSign, 
+  Layers, 
+  ShieldAlert, 
+  RefreshCw, 
+  Calendar, 
+  Percent, 
+  Building2, 
+  ChevronDown, 
+  X, 
+  AlertTriangle,
+  Trash2,
+  Loader2
+} from 'lucide-react';
+import { 
+  fetchStockItemsFromFirestore, 
+  subscribeStockItems,
+  deleteStockBatchFromFirestore 
+} from '../services/stockService';
 import { formatCurrency, formatDate, compareExpiryAsc, isNearExpiry } from '../utils/calculations';
+import SecurityPinModal from '../components/SecurityPinModal';
+import { useDialog } from '../context/DialogContext';
+import { assertOnline } from '../utils/networkUtils';
+import { recordSystemActivity } from '../services/systemAuditService';
 
 export default function InventoryPage({ searchQuery = '' }) {
   const [stockItems, setStockItems] = useState([]);
   const [isFetching, setIsFetching] = useState(true);
+  const [isActionLoading, setIsActionLoading] = useState(false);
+  const [pinModalConfig, setPinModalConfig] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'instock' | 'lowstock' | 'outofstock' | 'nearexpiry'
   const [selectedSupplier, setSelectedSupplier] = useState('all');
+
+  const { triggerAlert, triggerConfirm } = useDialog();
 
   // Fetch stock items from Firestore
   const loadStock = async () => {
@@ -41,6 +67,78 @@ export default function InventoryPage({ searchQuery = '' }) {
     const unsubscribe = subscribeStockItems(setStockItems);
     return () => unsubscribe();
   }, []);
+
+  // Delete a specific batch permanently with 2-step verification & security PIN
+  const handleDeleteBatch = async (batch) => {
+    if (!batch || !batch.id) return;
+
+    try {
+      assertOnline();
+    } catch (netErr) {
+      triggerAlert('Network Error', netErr.message, 'danger');
+      return;
+    }
+
+    const isConfirmed = await triggerConfirm(
+      'Delete Batch Confirmation',
+      `Are you sure you want to permanently delete batch "${batch.batchNo || 'N/A'}" of ${batch.medicineName}? (${batch.availableQuantity || 0} units available in stock). This action cannot be undone.`,
+      'danger',
+      'Delete Batch'
+    );
+
+    if (!isConfirmed) return;
+
+    setPinModalConfig({
+      actionTitle: 'Authorize Batch Deletion',
+      actionDescription: `Enter your 4-digit Security PIN to permanently delete batch "${batch.batchNo || 'N/A'}" of ${batch.medicineName}.`,
+      requireReason: false,
+      reasonPlaceholder: 'Reason for deleting batch (e.g. damaged, returned, expired) (optional)...',
+      onSuccess: async ({ reason }) => {
+        try {
+          assertOnline();
+          setIsActionLoading(true);
+          await deleteStockBatchFromFirestore(batch.id, reason);
+
+          await recordSystemActivity({
+            actionType: 'STOCK_BATCH_DELETE',
+            category: 'STOCK',
+            targetCollection: 'stock',
+            targetDocId: batch.id,
+            targetName: `${batch.medicineName} (Batch: ${batch.batchNo || 'N/A'})`,
+            details: {
+              stockId: batch.id,
+              medicineName: batch.medicineName,
+              batchNo: batch.batchNo,
+              expiryDate: batch.expiryDate,
+              availableQuantity: batch.availableQuantity,
+              receivedQuantity: batch.receivedQuantity,
+              supplierName: batch.supplierName,
+              mrp: batch.mrp,
+              purchaseRate: batch.purchaseRate
+            },
+            reason: reason || 'Authorized deletion of medicine stock batch',
+            stockImpact: `Removed ${batch.availableQuantity || 0} units from inventory`
+          }).catch(err => console.warn('Activity logging error:', err));
+
+          triggerAlert(
+            'Batch Deleted',
+            `Batch "${batch.batchNo || 'N/A'}" of ${batch.medicineName} was successfully deleted.`,
+            'success'
+          );
+        } catch (error) {
+          console.error('Failed to delete stock batch:', error);
+          triggerAlert(
+            'Delete Failed',
+            error.message || 'Failed to delete stock batch. Please check your connection.',
+            'danger'
+          );
+        } finally {
+          setIsActionLoading(false);
+          setPinModalConfig(null);
+        }
+      }
+    });
+  };
 
   // 1. Group stock items by medicine product and resolve 0-quantity sub-row rules
   const processedProducts = useMemo(() => {
@@ -513,6 +611,7 @@ export default function InventoryPage({ searchQuery = '' }) {
                   <th className="py-3.5 px-4 text-right">Purchase Rate (₹)</th>
                   <th className="py-3.5 px-4 text-right min-w-[110px]">Taxes (GST)</th>
                   <th className="py-3.5 px-4 text-right">Last Updated</th>
+                  <th className="py-3.5 px-4 text-center w-16">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
@@ -531,6 +630,7 @@ export default function InventoryPage({ searchQuery = '' }) {
                     <td className="py-4 px-4 text-right"><div className="h-3.5 bg-zinc-800 rounded w-12 ml-auto"></div></td>
                     <td className="py-4 px-4 text-right"><div className="h-3.5 bg-zinc-800 rounded w-20 ml-auto"></div></td>
                     <td className="py-4 px-4 text-right"><div className="h-3.5 bg-zinc-800 rounded w-24 ml-auto"></div></td>
+                    <td className="py-4 px-4 text-center"><div className="h-6 w-6 bg-zinc-800 rounded mx-auto"></div></td>
                   </tr>
                 ))}
               </tbody>
@@ -596,6 +696,7 @@ export default function InventoryPage({ searchQuery = '' }) {
                   <th className="py-3.5 px-4 text-right">Purchase Rate (₹)</th>
                   <th className="py-3.5 px-4 text-right min-w-[110px]">Taxes (GST)</th>
                   <th className="py-3.5 px-4 text-right">Last Updated</th>
+                  <th className="py-3.5 px-4 text-center w-16">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 font-medium">
@@ -730,6 +831,19 @@ export default function InventoryPage({ searchQuery = '' }) {
                             : 'N/A'
                           }
                         </td>
+
+                        {/* Action: Delete Batch */}
+                        <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBatch(item)}
+                            disabled={isActionLoading}
+                            className="p-1.5 text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-all border border-transparent hover:border-rose-500/20 active:scale-95 disabled:opacity-50 cursor-pointer"
+                            title={`Delete batch "${item.batchNo || ''}" from stock`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </td>
                       </tr>
                     );
                   });
@@ -739,6 +853,28 @@ export default function InventoryPage({ searchQuery = '' }) {
           </div>
         )}
       </div>
+
+      {/* Global Transparent Loader for Async Deletions */}
+      {isActionLoading && (
+        <div className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-black/60 backdrop-blur-[2px] space-y-3">
+          <div className="relative flex items-center justify-center">
+            <Loader2 className="h-10 w-10 text-zinc-100 animate-spin" />
+            <div className="absolute h-14 w-14 border border-zinc-100/20 rounded-full animate-ping"></div>
+          </div>
+          <span className="text-xs text-zinc-300 font-semibold tracking-wide">Deleting stock batch...</span>
+        </div>
+      )}
+
+      {/* Security PIN Authorization Modal */}
+      <SecurityPinModal
+        isOpen={!!pinModalConfig}
+        onClose={() => setPinModalConfig(null)}
+        onSuccess={pinModalConfig?.onSuccess}
+        actionTitle={pinModalConfig?.actionTitle || 'Authorize Batch Deletion'}
+        actionDescription={pinModalConfig?.actionDescription || 'Enter your 4-digit Security PIN to delete this batch.'}
+        requireReason={pinModalConfig?.requireReason || false}
+        reasonPlaceholder={pinModalConfig?.reasonPlaceholder || 'Reason for batch deletion (optional)...'}
+      />
     </div>
   );
 }

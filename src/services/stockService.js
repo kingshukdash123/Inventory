@@ -442,3 +442,42 @@ export async function applyCollectionBillDelta(oldBill, newBill, extraTxOps = nu
     }
   });
 }
+
+/**
+ * Delete a specific medicine stock batch document permanently from Firestore.
+ * Concurrency-safe atomic transaction that records an immutable stock ledger entry.
+ */
+export async function deleteStockBatchFromFirestore(stockDocId, reason = '') {
+  if (!stockDocId) {
+    throw new Error('Stock Document ID is required to delete a batch.');
+  }
+
+  const stockDocRef = doc(db, COLLECTION_NAME, stockDocId);
+
+  await runTransaction(db, async (transaction) => {
+    const snap = await transaction.get(stockDocRef);
+    if (!snap.exists()) {
+      throw new Error('Stock batch document not found or already deleted.');
+    }
+
+    const data = snap.data();
+    const availableQty = Number(data.availableQuantity) || 0;
+
+    // Record immutable ledger entry before deletion
+    recordStockLedgerEntry(transaction, {
+      stockDocId: stockDocId,
+      medicineName: data.medicineName || '',
+      batchNo: data.batchNo || '',
+      expiryDate: data.expiryDate || '',
+      qtyDelta: -availableQty,
+      balanceBefore: availableQty,
+      balanceAfter: 0,
+      actionType: 'BATCH_DELETE',
+      notes: reason ? `Batch manually deleted: ${reason}` : 'Batch manually deleted from stock'
+    });
+
+    transaction.delete(stockDocRef);
+  });
+
+  return true;
+}
