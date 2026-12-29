@@ -33,21 +33,24 @@ export default function HalfA4Bill({
   const pageSubtotal = items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
 
   const isValidInfo = (val) => {
-    if (!val || typeof val !== 'string') return false;
-    const trimmed = val.trim();
+    if (val === null || val === undefined) return false;
+    const trimmed = String(val).trim();
     if (!trimmed) return false;
     const upper = trimmed.toUpperCase();
-    return upper !== 'N/A' && upper !== 'NONE' && upper !== '-' && upper !== 'NULL' && upper !== 'UNDEFINED';
+    return upper !== 'N/A' && upper !== 'NA' && upper !== 'NONE' && upper !== '-' && upper !== 'NULL' && upper !== 'UNDEFINED';
   };
 
-  const sellerName = isValidInfo(sellerDetails?.name) ? sellerDetails.name.trim() : null;
-  const sellerAddress = isValidInfo(sellerDetails?.address) ? sellerDetails.address.trim() : null;
-  const sellerContact = isValidInfo(sellerDetails?.contact) ? sellerDetails.contact.trim() : null;
-  const sellerGstin = isValidInfo(sellerDetails?.gstin) ? sellerDetails.gstin.trim() : null;
-  const sellerDlNo = isValidInfo(sellerDetails?.dlNo) ? sellerDetails.dlNo.trim() : null;
+  const rawDocTaxId = sellingBill?.doctorTaxId || sellingBill?.taxId || sellingBill?.gstin;
+  const docTaxId = isValidInfo(rawDocTaxId) ? String(rawDocTaxId).trim() : null;
+  const showSellerDetails = Boolean(docTaxId);
+
+  const sellerName = showSellerDetails && isValidInfo(sellerDetails?.name) ? sellerDetails.name.trim() : null;
+  const sellerAddress = showSellerDetails && isValidInfo(sellerDetails?.address) ? sellerDetails.address.trim() : null;
+  const sellerContact = showSellerDetails && isValidInfo(sellerDetails?.contact) ? sellerDetails.contact.trim() : null;
+  const sellerGstin = showSellerDetails && isValidInfo(sellerDetails?.gstin) ? sellerDetails.gstin.trim() : null;
+  const sellerDlNo = showSellerDetails && isValidInfo(sellerDetails?.dlNo) ? sellerDetails.dlNo.trim() : null;
 
   const docAddress = isValidInfo(sellingBill?.doctorAddress) ? sellingBill.doctorAddress.trim() : null;
-  const docTaxId = isValidInfo(sellingBill?.doctorTaxId) ? sellingBill.doctorTaxId.trim() : null;
   const docDlNo = isValidInfo(sellingBill?.doctorDlNo || sellingBill?.dlNo) ? (sellingBill.doctorDlNo || sellingBill.dlNo).trim() : null;
   const docPhone = isValidInfo(sellingBill?.doctorPhone) ? sellingBill.doctorPhone.trim() : null;
 
@@ -58,15 +61,15 @@ export default function HalfA4Bill({
       <div>
         <div className="flex items-start justify-between border-b border-zinc-300 pb-2 gap-4">
           
-          {/* Seller Details (Left) */}
+          {/* Seller Details (Left) - Hidden when doctor has no PAN / Tax ID */}
           <div className="w-[50%] flex flex-col space-y-1">
-            {sellerName && (
+            {showSellerDetails && sellerName && (
               <h2 className="text-[15px] font-bold uppercase tracking-tight text-black font-sans leading-tight">
                 {sellerName}
               </h2>
             )}
             
-            {(sellerAddress || sellerContact) && (
+            {showSellerDetails && (sellerAddress || sellerContact) && (
               <p className="text-[11px] text-zinc-800 leading-tight">
                 {sellerAddress && (
                   <span>
@@ -82,7 +85,7 @@ export default function HalfA4Bill({
               </p>
             )}
 
-            {(sellerGstin || sellerDlNo) && (
+            {showSellerDetails && (sellerGstin || sellerDlNo) && (
               <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-zinc-800 pt-0.5">
                 {sellerGstin && (
                   <span>

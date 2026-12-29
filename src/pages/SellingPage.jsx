@@ -348,6 +348,7 @@ export default function SellingPage({ searchQuery }) {
         isOpen={!!billToPreview}
         onClose={() => setBillToPreview(null)}
         sellingBill={billToPreview}
+        doctors={doctors}
       />
 
       {/* Review Modal for Direct Draft Publish */}

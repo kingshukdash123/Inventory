@@ -16,6 +16,7 @@ export default function BillPreviewModal({
   isOpen,
   onClose,
   sellingBill,
+  doctors = [],
   zIndex = "z-50"
 }) {
   const [zoomLevel, setZoomLevel] = useState(0.85);
@@ -235,7 +236,33 @@ export default function BillPreviewModal({
 
   if (!isOpen || !sellingBill) return null;
 
-  const items = sellingBill.items || [];
+  const isValidTaxValue = (val) => {
+    if (val === null || val === undefined) return false;
+    const upper = String(val).trim().toUpperCase();
+    return Boolean(upper) && !['N/A', 'NA', 'NONE', '-', 'NULL', 'UNDEFINED'].includes(upper);
+  };
+
+  // Resolve PAN / Tax ID from bill first, then fallback to matching doctor record
+  const directTaxId = sellingBill.doctorTaxId || sellingBill.taxId || sellingBill.gstin;
+  let resolvedDoctorTaxId = isValidTaxValue(directTaxId) ? String(directTaxId).trim() : '';
+  if (!resolvedDoctorTaxId && Array.isArray(doctors) && doctors.length > 0) {
+    const matchedDoctor = doctors.find(
+      (d) =>
+        (sellingBill.doctorId && d.id && d.id === sellingBill.doctorId) ||
+        (sellingBill.doctorName && d.name?.trim().toLowerCase() === sellingBill.doctorName.trim().toLowerCase())
+    );
+    const docTax = matchedDoctor?.taxId || matchedDoctor?.gstin;
+    if (isValidTaxValue(docTax)) {
+      resolvedDoctorTaxId = String(docTax).trim();
+    }
+  }
+
+  const effectiveSellingBill =
+    resolvedDoctorTaxId && resolvedDoctorTaxId !== sellingBill.doctorTaxId
+      ? { ...sellingBill, doctorTaxId: resolvedDoctorTaxId }
+      : sellingBill;
+
+  const items = effectiveSellingBill.items || [];
 
   // Generate paginated physical A4 sheets
   const sheets = paginateSellingBill(items, {
@@ -361,7 +388,7 @@ export default function BillPreviewModal({
               {/* The A4 Page with 2 Halves */}
               <HalfA4BillSheet
                 sheet={sheet}
-                sellingBill={sellingBill}
+                sellingBill={effectiveSellingBill}
                 sellerDetails={sellerDetails}
               />
             </div>
