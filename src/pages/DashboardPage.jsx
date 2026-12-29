@@ -12,6 +12,7 @@ import {
   Loader2, 
   Search,
   Eye,
+  EyeOff,
   Activity
 } from 'lucide-react';
 import { formatCurrency } from '../utils/calculations';
@@ -44,6 +45,7 @@ export default function DashboardPage({ searchQuery = '' }) {
   const [filterType, setFilterType] = useState('ALL'); // 'ALL' | 'PURCHASE' | 'SALE' | 'REVISION' | 'DELETE' | 'SECURITY'
   const [localSearch, setLocalSearch] = useState('');
   const [selectedAuditActivity, setSelectedAuditActivity] = useState(null);
+  const [showStats, setShowStats] = useState(false);
 
   // Top Metric Cards State
   const [metrics, setMetrics] = useState({
@@ -184,6 +186,23 @@ export default function DashboardPage({ searchQuery = '' }) {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowStats((prev) => !prev)}
+            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+          >
+            {showStats ? (
+              <>
+                <EyeOff className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Hide Stats</span>
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Show Stats</span>
+              </>
+            )}
+          </button>
           <Link
             to="/collection_bill"
             className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 border border-zinc-800 text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors"
@@ -201,7 +220,8 @@ export default function DashboardPage({ searchQuery = '' }) {
         </div>
       </div>
 
-      {/* KPI Stats Grid */}
+      {/* KPI Stats Grid (initially hidden, toggled via header button) */}
+      {showStats && (
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         
         {/* Purchases */}
@@ -257,6 +277,7 @@ export default function DashboardPage({ searchQuery = '' }) {
         </div>
 
       </div>
+      )}
 
       {/* Main Activity Ledger */}
       <div className="bg-zinc-900/40 border border-zinc-800/80 rounded-2xl overflow-hidden shadow-lg">

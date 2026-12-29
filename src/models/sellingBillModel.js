@@ -13,6 +13,10 @@ export class SellingBillItem {
         sgstAmount = 0,
         nettRate = 0,
         amount = 0,
+        costTaxableBase = null,
+        costNettRate = null,
+        costSource = "",
+        supplierName = "",
     } = {}) {
         this.itemName = itemName;
         this.quantity = Number(quantity) || 0;
@@ -27,6 +31,14 @@ export class SellingBillItem {
         this.sgstAmount = Number(sgstAmount) || 0;
         this.nettRate = Number(nettRate) || 0;
         this.amount = Number(amount) || 0;
+        this.costTaxableBase = costTaxableBase !== null && costTaxableBase !== undefined && Number(costTaxableBase) > 0
+            ? Number(costTaxableBase)
+            : null;
+        this.costNettRate = costNettRate !== null && costNettRate !== undefined && Number(costNettRate) > 0
+            ? Number(costNettRate)
+            : null;
+        this.costSource = costSource || "";
+        this.supplierName = supplierName || "";
     }
 
     static fromJson(json = {}) {
@@ -44,11 +56,15 @@ export class SellingBillItem {
             sgstAmount: json.sgstAmount || 0,
             nettRate: json.nettRate || 0,
             amount: json.amount || 0,
+            costTaxableBase: json.costTaxableBase ?? null,
+            costNettRate: json.costNettRate ?? null,
+            costSource: json.costSource || "",
+            supplierName: json.supplierName || "",
         });
     }
 
     toJson() {
-        return {
+        const json = {
             itemName: this.itemName,
             quantity: this.quantity,
             batchNo: this.batchNo,
@@ -63,6 +79,19 @@ export class SellingBillItem {
             nettRate: this.nettRate,
             amount: this.amount,
         };
+        if (this.costTaxableBase !== null && this.costTaxableBase > 0) {
+            json.costTaxableBase = this.costTaxableBase;
+        }
+        if (this.costNettRate !== null && this.costNettRate > 0) {
+            json.costNettRate = this.costNettRate;
+        }
+        if (this.costSource) {
+            json.costSource = this.costSource;
+        }
+        if (this.supplierName) {
+            json.supplierName = this.supplierName;
+        }
+        return json;
     }
 }
 

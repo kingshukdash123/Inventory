@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { 
   Receipt, 
   Eye, 
+  EyeOff,
   Edit3,
   Trash2, 
   Building2, 
@@ -31,6 +32,7 @@ export default function CollectionBillsList({
   isFetching = false
 }) {
   const [collectionBillMode, setCollectionBillMode] = useState('official'); // 'official' (Published) | 'draft'
+  const [showStats, setShowStats] = useState(false);
 
   const currentCollectionBills = collectionBillMode === 'official' ? officialCollectionBills : draftCollectionBills;
 
@@ -105,7 +107,25 @@ export default function CollectionBillsList({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setShowStats((prev) => !prev)}
+            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 px-3 py-2 rounded-lg text-xs font-semibold transition-all active:scale-95 cursor-pointer"
+          >
+            {showStats ? (
+              <>
+                <EyeOff className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Hide Stats</span>
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Show Stats</span>
+              </>
+            )}
+          </button>
+
           {/* Toggle Switch between Published Bills & Draft Bills */}
           <div className="flex items-center bg-zinc-900 border border-zinc-800 p-1 rounded-xl">
             <button
@@ -143,7 +163,8 @@ export default function CollectionBillsList({
         </div>
       </div>
 
-      {/* Published Store Metrics Cards */}
+      {/* Published Store Metrics Cards (initially hidden, toggled via header button) */}
+      {showStats && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Total Bills */}
         <div className="bg-zinc-900/90 border border-zinc-800 p-4 rounded-xl shadow-sm">
@@ -221,6 +242,7 @@ export default function CollectionBillsList({
           </div>
         </div>
       </div>
+      )}
 
       {/* Notice Banner when in Draft Bills Mode */}
       {collectionBillMode === 'draft' && (
@@ -260,7 +282,7 @@ export default function CollectionBillsList({
       {/* Bills Table Card */}
       <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl overflow-hidden shadow-xl min-h-[200px] relative">
         {isFetching ? (
-          <div className="overflow-auto max-h-[calc(100vh-320px)] min-h-[250px] relative">
+          <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-320px)]' : 'max-h-[calc(100vh-220px)]'}`}>
             <table className="w-full text-left text-xs text-zinc-300">
               <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase tracking-wider text-[11px] z-10">
                 <tr>
@@ -307,7 +329,7 @@ export default function CollectionBillsList({
             </p>
           </div>
         ) : (
-          <div className="overflow-auto max-h-[calc(100vh-320px)] min-h-[250px] relative">
+          <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-320px)]' : 'max-h-[calc(100vh-220px)]'}`}>
             <table className="w-full text-left text-xs text-zinc-300">
               <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase tracking-wider text-[11px] z-10">
                 <tr>

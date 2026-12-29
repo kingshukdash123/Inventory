@@ -74,6 +74,72 @@ function applyDoctorAdjustmentsInTx(transaction, docAdjList = [], doctorSnapMap 
 }
 
 /**
+ * Build an authoritative cost snapshot map from stock doc snapshots read inside a transaction.
+ */
+function buildCostSnapshotMap(targetDocSnapMap) {
+  const costMap = new Map();
+  for (const [key, snap] of targetDocSnapMap.entries()) {
+    if (!snap || !snap.exists()) continue;
+    const data = snap.data();
+    const purchaseNett = Number(data.purchaseRate) || 0;
+    if (purchaseNett <= 0) continue;
+    const cgst = Number(data.cgstPercent) || 0;
+    const sgst = Number(data.sgstPercent) || 0;
+    const gstFactor = 1 + (cgst + sgst) / 100;
+    costMap.set(key, {
+      costTaxableBase: Number((purchaseNett / gstFactor).toFixed(4)),
+      costNettRate: Number(purchaseNett.toFixed(4)),
+      costSource: 'SNAPSHOT',
+      supplierName: (data.supplierName || '').trim(),
+    });
+  }
+  return costMap;
+}
+
+/**
+ * Attach cost snapshots to selling bill items, preserving existing SNAPSHOT costs on edits.
+ */
+function applyCostSnapshotsToItems(items = [], costSnapshotMap = new Map(), existingItems = []) {
+  const prevSnapshotByKey = new Map();
+  for (const prev of existingItems || []) {
+    if (prev && prev.costSource === 'SNAPSHOT' && Number(prev.costNettRate) > 0) {
+      const k = normalizeStockKey(prev.itemName || '', prev.batchNo || '', prev.expiryDate || '');
+      prevSnapshotByKey.set(k, {
+        costTaxableBase: Number(prev.costTaxableBase) || null,
+        costNettRate: Number(prev.costNettRate) || null,
+        costSource: 'SNAPSHOT',
+        supplierName: prev.supplierName || '',
+      });
+    }
+  }
+
+  return items.map((item) => {
+    const base = typeof item?.toJson === 'function' ? item.toJson() : { ...item };
+    const k = normalizeStockKey(base.itemName || '', base.batchNo || '', base.expiryDate || '');
+    const preserved = prevSnapshotByKey.get(k);
+    const merged = preserved
+      ? { ...base, ...preserved }
+      : costSnapshotMap.has(k)
+      ? { ...base, ...costSnapshotMap.get(k) }
+      : base;
+
+    if (merged.costTaxableBase === undefined || merged.costTaxableBase === null || Number(merged.costTaxableBase) <= 0) {
+      delete merged.costTaxableBase;
+    }
+    if (merged.costNettRate === undefined || merged.costNettRate === null || Number(merged.costNettRate) <= 0) {
+      delete merged.costNettRate;
+    }
+    if (!merged.costSource) {
+      delete merged.costSource;
+    }
+    if (!merged.supplierName) {
+      delete merged.supplierName;
+    }
+    return merged;
+  });
+}
+
+/**
  * Helper to group line items in a selling bill by unique composite key
  */
 function groupSellingItems(items = []) {
@@ -171,8 +237,9 @@ export async function deductBillFromStock(sellingBill, extraTxOps = null, doctor
     }
 
     // 3. Execute extra operations (e.g. creating the bill doc) in the exact same transaction
+    const costSnapshotMap = buildCostSnapshotMap(targetDocSnapMap);
     if (extraTxOps && typeof extraTxOps === 'function') {
-      extraTxOps(transaction);
+      extraTxOps(transaction, costSnapshotMap);
     }
 
     // 4. Update doctor balance in the exact same transaction
@@ -344,8 +411,9 @@ export async function applySellingBillDelta(oldBill, newBill, extraTxOps = null,
     }
 
     // 3. Execute extra operations (e.g. updating the bill doc)
+    const costSnapshotMap = buildCostSnapshotMap(targetDocSnapMap);
     if (extraTxOps && typeof extraTxOps === 'function') {
-      extraTxOps(transaction);
+      extraTxOps(transaction, costSnapshotMap);
     }
 
     // 4. Update doctor balance in the exact same transaction
@@ -412,8 +480,10 @@ export async function addSellingBillToFirestore(sellingBillData) {
     // Commit selling bill document creation, stock deduction, and doctor balance update in a single atomic transaction
     await deductBillFromStock(
       sellingBill,
-      (transaction) => {
-        transaction.set(billDocRef, sellingBill.toJson());
+      (transaction, costSnapshotMap = new Map()) => {
+        const billJson = sellingBill.toJson();
+        billJson.items = applyCostSnapshotsToItems(billJson.items, costSnapshotMap);
+        transaction.set(billDocRef, billJson);
       },
       doctorAdjustments
     );
@@ -490,8 +560,9 @@ export async function updateSellingBillInFirestore(sellingBillId, sellingBillDat
 
     await deductBillFromStock(
       sellingBill,
-      (transaction) => {
-        transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+      (transaction, costSnapshotMap = new Map()) => {
+        const snapItems = applyCostSnapshotsToItems(payload.items, costSnapshotMap, oldBill?.items || []);
+        transaction.update(docRef, { ...payload, items: snapItems, updatedAt: serverTimestamp() });
       },
       doctorAdjustments
     );
@@ -524,8 +595,9 @@ export async function updateSellingBillInFirestore(sellingBillId, sellingBillDat
     await applySellingBillDelta(
       oldBill,
       sellingBill,
-      (transaction) => {
-        transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+      (transaction, costSnapshotMap = new Map()) => {
+        const snapItems = applyCostSnapshotsToItems(payload.items, costSnapshotMap, oldBill?.items || []);
+        transaction.update(docRef, { ...payload, items: snapItems, updatedAt: serverTimestamp() });
       },
       doctorAdjustments
     );
@@ -608,8 +680,9 @@ export async function publishDraftSellingBillToFirestore(draftSellingBill) {
   // Commit published status update, stock deduction, and doctor balance update together atomically
   await deductBillFromStock(
     publishedBill,
-    (transaction) => {
-      transaction.update(docRef, { ...payload, updatedAt: serverTimestamp() });
+    (transaction, costSnapshotMap = new Map()) => {
+      const snapItems = applyCostSnapshotsToItems(payload.items, costSnapshotMap);
+      transaction.update(docRef, { ...payload, items: snapItems, updatedAt: serverTimestamp() });
     },
     doctorAdjustments
   );

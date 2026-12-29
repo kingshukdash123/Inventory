@@ -9,7 +9,9 @@ import {
   Trash2,
   Calendar,
   Loader2,
-  UserCheck
+  UserCheck,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { useDialog } from '../context/DialogContext';
 import { fetchDoctorsFromFirestore, subscribeDoctors } from '../services/doctorService';
@@ -23,6 +25,7 @@ import DoctorHistoryModal from '../components/DoctorHistoryModal';
 
 export default function PaymentCollectionPage({ searchQuery = '' }) {
   const [activeTab, setActiveTab] = useState('analytics'); // 'analytics' | 'history'
+  const [showStats, setShowStats] = useState(false);
   const [doctors, setDoctors] = useState([]);
   const [payments, setPayments] = useState([]);
   const [sellingBills, setSellingBills] = useState([]);
@@ -193,8 +196,28 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
           </p>
         </div>
 
-        {/* Tab Selection */}
-        <div className="flex items-center bg-zinc-900 border border-zinc-800 p-1 rounded-xl">
+        {/* Actions & Tab Selection */}
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setShowStats((prev) => !prev)}
+            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 px-3 py-2 rounded-lg text-xs font-semibold transition-all active:scale-95 cursor-pointer"
+          >
+            {showStats ? (
+              <>
+                <EyeOff className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Hide Stats</span>
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Show Stats</span>
+              </>
+            )}
+          </button>
+
+          {/* Tab Selection */}
+          <div className="flex items-center bg-zinc-900 border border-zinc-800 p-1 rounded-xl">
           <button
             onClick={() => setActiveTab('analytics')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
@@ -218,10 +241,12 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
             <History className="h-3.5 w-3.5" />
             <span>Recent Payments</span>
           </button>
+          </div>
         </div>
       </div>
 
-      {/* KPI Cards */}
+      {/* KPI Cards (initially hidden, toggled via header button) */}
+      {showStats && (
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {/* Total Outstanding Dues */}
         <div className="bg-zinc-900/90 border border-zinc-800 p-4 rounded-xl shadow-sm">
@@ -277,6 +302,7 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
           </div>
         </div>
       </div>
+      )}
 
 
 
@@ -285,7 +311,7 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
         {activeTab === 'analytics' ? (
           /* Tab: Doctors & Analytics */
           isFetching ? (
-            <div className="overflow-auto max-h-[calc(100vh-420px)] min-h-[250px] relative">
+            <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-420px)]' : 'max-h-[calc(100vh-260px)]'}`}>
               <table className="w-full text-left text-xs text-zinc-350">
                 <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase text-[10px] tracking-wider z-10">
                   <tr>
@@ -318,7 +344,7 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
               </p>
             </div>
           ) : (
-            <div className="overflow-auto max-h-[calc(100vh-420px)] min-h-[250px] relative">
+            <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-420px)]' : 'max-h-[calc(100vh-260px)]'}`}>
               <table className="w-full text-left text-xs text-zinc-350">
                 <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase text-[10px] tracking-wider z-10">
                   <tr>
@@ -386,7 +412,7 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
         ) : (
           /* Tab: Recent Payments */
           isFetching ? (
-            <div className="overflow-auto max-h-[calc(100vh-420px)] min-h-[250px] relative">
+            <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-420px)]' : 'max-h-[calc(100vh-260px)]'}`}>
               <table className="w-full text-left text-xs text-zinc-350">
                 <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase text-[10px] tracking-wider z-10">
                   <tr>
@@ -421,7 +447,7 @@ export default function PaymentCollectionPage({ searchQuery = '' }) {
               </p>
             </div>
           ) : (
-            <div className="overflow-auto max-h-[calc(100vh-420px)] min-h-[250px] relative">
+            <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-420px)]' : 'max-h-[calc(100vh-260px)]'}`}>
               <table className="w-full text-left text-xs text-zinc-350">
                 <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase text-[10px] tracking-wider z-10">
                   <tr>

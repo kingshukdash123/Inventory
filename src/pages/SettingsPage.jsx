@@ -19,15 +19,21 @@ import {
   saveSellerDetailsToFirestore,
   fetchSecuritySettings,
   saveSecurityPin,
-  verifySecurityPin
+  verifySecurityPin,
+  fetchAnalyticsSecuritySettings,
+  saveAnalyticsSecurityPin,
+  verifyAnalyticsPin
 } from '../services/settingsService';
 import { recordSystemActivity } from '../services/systemAuditService';
+import {
+  getSettingsUnlocked,
+  setSettingsUnlocked,
+  resetAllPinLocks
+} from '../utils/pinLockState';
 
 export default function SettingsPage() {
-  // Settings PIN Gate: require security PIN to enter Settings tab
-  const [isUnlocked, setIsUnlocked] = useState(() => {
-    return sessionStorage.getItem('settings_pin_unlocked') === 'true';
-  });
+  // Settings PIN Gate: require security PIN to enter Settings tab (resets on every refresh/reopen)
+  const [isUnlocked, setIsUnlocked] = useState(() => getSettingsUnlocked());
   const [gatePin, setGatePin] = useState('');
   const [gateError, setGateError] = useState('');
   const [isGateVerifying, setIsGateVerifying] = useState(false);
@@ -51,8 +57,23 @@ export default function SettingsPage() {
   const [isPinSaving, setIsPinSaving] = useState(false);
   const [hasCustomPin, setHasCustomPin] = useState(false);
 
+  // Analytics PIN states (strictly separate from Settings PIN)
+  const [currentAnalyticsPin, setCurrentAnalyticsPin] = useState('');
+  const [newAnalyticsPin, setNewAnalyticsPin] = useState('');
+  const [confirmAnalyticsPin, setConfirmAnalyticsPin] = useState('');
+  const [isAnalyticsPinSaving, setIsAnalyticsPinSaving] = useState(false);
+  const [hasCustomAnalyticsPin, setHasCustomAnalyticsPin] = useState(false);
+
   const { triggerAlert, triggerConfirm } = useDialog();
   const { currentUser, logout } = useAuth();
+
+  useEffect(() => {
+    const syncLockState = () => {
+      setIsUnlocked(getSettingsUnlocked());
+    };
+    window.addEventListener('settings-lock-changed', syncLockState);
+    return () => window.removeEventListener('settings-lock-changed', syncLockState);
+  }, []);
 
   // Focus gate input when locked
   useEffect(() => {
@@ -79,7 +100,7 @@ export default function SettingsPage() {
       setGateError('');
       const isValid = await verifySecurityPin(gatePin);
       if (isValid) {
-        sessionStorage.setItem('settings_pin_unlocked', 'true');
+        setSettingsUnlocked(true);
         setIsUnlocked(true);
         setGatePin('');
       } else {
@@ -98,7 +119,7 @@ export default function SettingsPage() {
   };
 
   const handleLockSettings = () => {
-    sessionStorage.removeItem('settings_pin_unlocked');
+    setSettingsUnlocked(false);
     setIsUnlocked(false);
     setGatePin('');
     setGateError('');
@@ -107,7 +128,7 @@ export default function SettingsPage() {
   const handleLogoutFromSettings = async () => {
     const confirmed = await triggerConfirm('Sign Out', 'Are you sure you want to log out?', 'warning', 'Sign Out');
     if (confirmed) {
-      sessionStorage.removeItem('settings_pin_unlocked');
+      resetAllPinLocks();
       logout();
     }
   };
@@ -148,9 +169,15 @@ export default function SettingsPage() {
         }
 
         // 3. Fetch security PIN config
-        const sec = await fetchSecuritySettings();
+        const [sec, analyticsSec] = await Promise.all([
+          fetchSecuritySettings(),
+          fetchAnalyticsSecuritySettings()
+        ]);
         if (sec) {
           setHasCustomPin(Boolean(sec.hasCustomPin));
+        }
+        if (analyticsSec) {
+          setHasCustomAnalyticsPin(Boolean(analyticsSec.hasCustomPin));
         }
       } catch (err) {
         console.error('Error fetching settings:', err);
@@ -212,6 +239,64 @@ export default function SettingsPage() {
       triggerAlert('Error Updating PIN', err.message || 'Failed to update PIN. Check connection.', 'danger');
     } finally {
       setIsPinSaving(false);
+    }
+  };
+
+  const handleUpdateAnalyticsPin = async (e) => {
+    e.preventDefault();
+
+    if (!currentAnalyticsPin || currentAnalyticsPin.length < 4) {
+      triggerAlert('Current Analytics PIN Required', 'Please enter your previous/current Analytics PIN.', 'warning');
+      return;
+    }
+
+    if (!newAnalyticsPin || newAnalyticsPin.length < 4) {
+      triggerAlert('Invalid New PIN', 'New Analytics PIN must be at least 4 digits.', 'warning');
+      return;
+    }
+
+    if (newAnalyticsPin !== confirmAnalyticsPin) {
+      triggerAlert('PIN Mismatch', 'The New Analytics PIN and Confirm PIN do not match.', 'warning');
+      return;
+    }
+
+    try {
+      setIsAnalyticsPinSaving(true);
+
+      const isPreviousValid = await verifyAnalyticsPin(currentAnalyticsPin);
+      if (!isPreviousValid) {
+        triggerAlert('Incorrect Previous PIN', 'The previous Analytics PIN you entered is incorrect. Please try again.', 'danger');
+        return;
+      }
+
+      const matchesSettingsPin = await verifySecurityPin(newAnalyticsPin);
+      if (matchesSettingsPin) {
+        triggerAlert('Must Be Different', 'Analytics PIN must be different from your Settings Security PIN.', 'warning');
+        return;
+      }
+
+      await saveAnalyticsSecurityPin(newAnalyticsPin);
+      setHasCustomAnalyticsPin(true);
+      setCurrentAnalyticsPin('');
+      setNewAnalyticsPin('');
+      setConfirmAnalyticsPin('');
+      await recordSystemActivity({
+        actionType: 'ANALYTICS_PIN_CHANGE',
+        targetCollection: 'settings',
+        targetDocId: 'analytics_security_settings',
+        reason: 'Updated separate Analytics PIN'
+      }).catch(err => console.warn('Activity logging warning:', err));
+
+      triggerAlert(
+        'Analytics PIN Updated',
+        'Analytics PIN updated successfully! Use this new PIN to expand and access Analytics.',
+        'success'
+      );
+    } catch (err) {
+      console.error('Failed to update Analytics PIN:', err);
+      triggerAlert('Error Updating PIN', err.message || 'Failed to update Analytics PIN. Check connection.', 'danger');
+    } finally {
+      setIsAnalyticsPinSaving(false);
     }
   };
 
@@ -584,6 +669,105 @@ export default function SettingsPage() {
                 <Check className="h-4 w-4 text-emerald-400" />
               )}
               <span>{isPinSaving ? 'Updating PIN...' : 'Update Security PIN'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* Analytics PIN Protection Section (Separate Password) */}
+      <div className="bg-zinc-900/60 border border-zinc-800 rounded-xl p-6 space-y-4 shadow-xl">
+        <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-lg bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-zinc-100 flex flex-wrap items-center gap-2">
+                <span>Analytics PIN Protection</span>
+                {hasCustomAnalyticsPin ? (
+                  <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded font-mono">
+                    Custom PIN Active
+                  </span>
+                ) : (
+                  <span className="text-[10px] bg-zinc-800 text-zinc-400 border border-zinc-700 px-2 py-0.5 rounded font-mono">
+                    Default PIN (5678)
+                  </span>
+                )}
+              </h4>
+              <p className="text-[11px] text-zinc-500">
+                Separate PIN required to expand and view the Analytics section. Must be different from the Settings PIN.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleUpdateAnalyticsPin} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                Previous / Current PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={currentAnalyticsPin}
+                onChange={(e) => setCurrentAnalyticsPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                New Analytics PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={newAnalyticsPin}
+                onChange={(e) => setNewAnalyticsPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
+                Confirm New PIN
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                value={confirmAnalyticsPin}
+                onChange={(e) => setConfirmAnalyticsPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full bg-zinc-950 border border-zinc-800 focus:border-cyan-500 rounded-lg px-3 py-2 text-xs text-zinc-200 outline-none font-mono tracking-widest"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-zinc-500 flex items-center gap-1">
+              <ShieldCheck className="h-3.5 w-3.5 text-zinc-400" />
+              Stored separately with its own salt and SHA-256 hash.
+            </span>
+            <button
+              type="submit"
+              disabled={isAnalyticsPinSaving || !currentAnalyticsPin || currentAnalyticsPin.length < 4 || !newAnalyticsPin || newAnalyticsPin.length < 4}
+              className="flex items-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold px-4 py-2 rounded-lg border border-zinc-700 transition-all disabled:opacity-40 cursor-pointer"
+            >
+              {isAnalyticsPinSaving ? (
+                <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
+              ) : (
+                <Check className="h-4 w-4 text-cyan-400" />
+              )}
+              <span>{isAnalyticsPinSaving ? 'Updating PIN...' : 'Update Analytics PIN'}</span>
             </button>
           </div>
         </form>

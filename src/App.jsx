@@ -5,6 +5,8 @@ import Sidebar from './components/Sidebar';
 import Navbar from './components/Navbar';
 import { DialogProvider } from './context/DialogContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { PeriodFilterProvider } from './context/PeriodFilterContext';
+import { AnalyticsDataProvider } from './context/AnalyticsDataContext';
 import LoginPage from './pages/LoginPage';
 
 // Page Components
@@ -14,6 +16,7 @@ import SellingPage from './pages/SellingPage';
 import PaymentCollectionPage from './pages/PaymentCollectionPage';
 import InventoryPage from './pages/InventoryPage';
 import SettingsPage from './pages/SettingsPage';
+import AnalyticsPage from './pages/AnalyticsPage';
 
 function AppContent() {
   const { isAuthenticated, loading } = useAuth();
@@ -40,18 +43,18 @@ function AppContent() {
     <div className="h-screen w-screen bg-zinc-950 text-zinc-100 flex font-sans antialiased selection:bg-white selection:text-black overflow-hidden">
       {/* Mobile Sidebar Overlay */}
       {isSidebarOpen && (
-        <div 
-          onClick={() => setIsSidebarOpen(false)} 
+        <div
+          onClick={() => setIsSidebarOpen(false)}
           className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] lg:hidden"
         />
       )}
 
       {/* Sidebar Navigation */}
-      <Sidebar 
-        isOpen={isSidebarOpen} 
-        onClose={() => setIsSidebarOpen(false)} 
+      <Sidebar
+        isOpen={isSidebarOpen}
+        onClose={() => setIsSidebarOpen(false)}
         isCollapsed={isSidebarCollapsed}
-        onToggleCollapse={() => setIsSidebarCollapsed(prev => !prev)}
+        onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
       />
 
       {/* Main Content Area */}
@@ -59,34 +62,28 @@ function AppContent() {
         <Navbar
           searchQuery={searchQuery}
           setSearchQuery={setSearchQuery}
-          onToggleSidebar={() => setIsSidebarOpen(prev => !prev)}
+          onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
         />
 
         <main className="flex-1 overflow-y-auto">
           <Routes>
-            {/* Default Route: Dashboard */}
+            {/* Operations */}
             <Route path="/" element={<DashboardPage searchQuery={searchQuery} />} />
-
-            {/* Medicine Collection Page */}
             <Route path="/collection_bill" element={<CollectionPage searchQuery={searchQuery} />} />
-
-            {/* Medicine Selling Page */}
             <Route path="/selling_bill" element={<SellingPage searchQuery={searchQuery} />} />
-
-            {/* Doctor Details & Balances Page */}
             <Route path="/doctors" element={<PaymentCollectionPage searchQuery={searchQuery} />} />
             <Route path="/payments" element={<Navigate to="/doctors" replace />} />
-
-            {/* Medicine Stock Page */}
             <Route path="/stock" element={<InventoryPage searchQuery={searchQuery} />} />
-
-            {/* Pharma Suppliers Page (Redirected to Stock) */}
             <Route path="/suppliers" element={<Navigate to="/stock" replace />} />
 
-            {/* Tax & Analytics Page (Redirected to Dashboard) */}
-            <Route path="/analytics" element={<Navigate to="/" replace />} />
+            {/* Dedicated Analytics Suite */}
+            <Route path="/analytics" element={<Navigate to="/analytics/overview" replace />} />
+            <Route
+              path="/analytics/:section"
+              element={<AnalyticsPage searchQuery={searchQuery} />}
+            />
 
-            {/* System Preferences Page */}
+            {/* System Preferences */}
             <Route path="/settings" element={<SettingsPage />} />
 
             {/* Fallback Route */}
@@ -102,9 +99,12 @@ export default function App() {
   return (
     <AuthProvider>
       <DialogProvider>
-        <AppContent />
+        <PeriodFilterProvider>
+          <AnalyticsDataProvider>
+            <AppContent />
+          </AnalyticsDataProvider>
+        </PeriodFilterProvider>
       </DialogProvider>
     </AuthProvider>
   );
 }
-

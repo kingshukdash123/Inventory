@@ -161,7 +161,10 @@ export default function DoctorHistoryModal({
                           <td className="py-2.5 px-3 text-zinc-450">{formatDate(bill.invoiceDate)}</td>
                           <td className="py-2.5 px-3 text-right font-mono text-zinc-400">{(bill.items || []).length}</td>
                           <td className="py-2.5 px-3 text-right font-mono font-semibold text-zinc-200">
-                            {bill.summary?.totalAmount?.toFixed(2)}
+                            {(bill.summary?.grandTotal !== undefined
+                              ? bill.summary.grandTotal
+                              : Math.max(0, (bill.summary?.totalAmount || 0) - (bill.summary?.fixedDiscount || 0))
+                            ).toFixed(2)}
                           </td>
                           <td className="py-2.5 px-2 text-center">
                             <span className="p-1 rounded text-zinc-500 group-hover:text-zinc-200 group-hover:bg-zinc-800 transition-colors inline-flex items-center">

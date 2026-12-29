@@ -10,7 +10,8 @@ export default function SecurityPinModal({
   actionDescription = 'Enter your 4-digit PIN to confirm this action.',
   requireReason = false,
   showReasonInput = true,
-  reasonPlaceholder = 'State reason for this action (optional)...'
+  reasonPlaceholder = 'State reason for this action (optional)...',
+  verifyPinFn = verifySecurityPin
 }) {
   const [pin, setPin] = useState('');
   const [reason, setReason] = useState('');
@@ -77,7 +78,7 @@ export default function SecurityPinModal({
       setIsVerifying(true);
       setError('');
 
-      const isValid = await verifySecurityPin(pin);
+      const isValid = await verifyPinFn(pin);
       if (isValid) {
         onSuccess({ pin, reason: reason.trim() });
         onClose();

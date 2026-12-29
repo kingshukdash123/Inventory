@@ -12,7 +12,9 @@ import {
   X, 
   AlertTriangle,
   Trash2,
-  Loader2
+  Loader2,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { 
   fetchStockItemsFromFirestore, 
@@ -22,6 +24,7 @@ import {
 import { formatCurrency, formatDate, compareExpiryAsc, isNearExpiry } from '../utils/calculations';
 import SecurityPinModal from '../components/SecurityPinModal';
 import { useDialog } from '../context/DialogContext';
+import { useAnalyticsData } from '../context/AnalyticsDataContext';
 import { assertOnline } from '../utils/networkUtils';
 import { recordSystemActivity } from '../services/systemAuditService';
 
@@ -32,8 +35,10 @@ export default function InventoryPage({ searchQuery = '' }) {
   const [pinModalConfig, setPinModalConfig] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'instock' | 'lowstock' | 'outofstock' | 'nearexpiry'
   const [selectedSupplier, setSelectedSupplier] = useState('all');
+  const [showStats, setShowStats] = useState(false);
 
   const { triggerAlert, triggerConfirm } = useDialog();
+  const { refreshBatchDeletes } = useAnalyticsData();
 
   // Fetch stock items from Firestore
   const loadStock = async () => {
@@ -98,6 +103,7 @@ export default function InventoryPage({ searchQuery = '' }) {
           assertOnline();
           setIsActionLoading(true);
           await deleteStockBatchFromFirestore(batch.id, reason);
+          refreshBatchDeletes();
 
           await recordSystemActivity({
             actionType: 'STOCK_BATCH_DELETE',
@@ -303,8 +309,6 @@ export default function InventoryPage({ searchQuery = '' }) {
     return sum + (item.availableQuantity * item.doctorRate);
   }, 0);
 
-  const totalReceivedQty = stockItems.reduce((sum, item) => sum + (Number(item.receivedQuantity) || 0), 0);
-
   // Status counts relative to the active supplier selection
   const statusInStockBatches = batchesForSupplier.filter(item => item.availableQuantity >= 10).length;
   const statusLowStockAlerts = batchesForSupplier.filter(item => item.availableQuantity > 0 && item.availableQuantity < 10).length;
@@ -332,11 +336,29 @@ export default function InventoryPage({ searchQuery = '' }) {
           </p>
         </div>
 
-        <div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowStats((prev) => !prev)}
+            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all active:scale-95 cursor-pointer"
+          >
+            {showStats ? (
+              <>
+                <EyeOff className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Hide Stats</span>
+              </>
+            ) : (
+              <>
+                <Eye className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Show Stats</span>
+              </>
+            )}
+          </button>
+
           <button
             onClick={loadStock}
             disabled={isFetching}
-            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 border border-zinc-800 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+            className="flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin text-zinc-400' : ''}`} />
             <span>{isFetching ? 'Refreshing...' : 'Refresh Stock'}</span>
@@ -344,8 +366,9 @@ export default function InventoryPage({ searchQuery = '' }) {
         </div>
       </div>
 
-      {/* Metrics Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      {/* Metrics Row (initially hidden, toggled via header button) */}
+      {showStats && (
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Total Unique Medicines */}
         <div className="bg-zinc-900/90 border border-zinc-800 p-4 rounded-xl shadow-sm">
           <div className="flex items-center justify-between">
@@ -397,24 +420,6 @@ export default function InventoryPage({ searchQuery = '' }) {
               <h3 className="text-2xl font-bold text-zinc-100">{formatCurrency(totalDoctorRateValue)}</h3>
             )}
             <p className="text-[11px] text-zinc-500 mt-0.5">Based on doctor rates</p>
-          </div>
-        </div>
-
-        {/* Total Items Received */}
-        <div className="bg-zinc-900/90 border border-zinc-800 p-4 rounded-xl shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400">Total Received Qty</span>
-            <div className="p-2 rounded-lg bg-zinc-800/80 text-zinc-300 border border-zinc-700/60">
-              <Package className="h-4 w-4" />
-            </div>
-          </div>
-          <div className="mt-3">
-            {isFetching ? (
-              <div className="h-7 w-20 bg-zinc-800 rounded animate-pulse mt-1"></div>
-            ) : (
-              <h3 className="text-2xl font-bold text-zinc-100">{totalReceivedQty} units</h3>
-            )}
-            <p className="text-[11px] text-zinc-500 mt-0.5">Cumulative units purchased</p>
           </div>
         </div>
 
@@ -483,6 +488,7 @@ export default function InventoryPage({ searchQuery = '' }) {
           </div>
         </div>
       </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-zinc-800 pb-3">
@@ -594,7 +600,7 @@ export default function InventoryPage({ searchQuery = '' }) {
       {/* Stock Table Card */}
       <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl overflow-hidden shadow-xl min-h-[200px] relative">
         {isFetching ? (
-          <div className="overflow-auto max-h-[calc(100vh-360px)] min-h-[250px] relative">
+          <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-360px)]' : 'max-h-[calc(100vh-250px)]'}`}>
             <table className="w-full text-left text-xs text-zinc-300 min-w-[1300px]">
               <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase tracking-wider text-[10px] z-10">
                 <tr>
@@ -679,7 +685,7 @@ export default function InventoryPage({ searchQuery = '' }) {
             )}
           </div>
         ) : (
-          <div className="overflow-auto max-h-[calc(100vh-360px)] min-h-[250px] relative">
+          <div className={`overflow-auto min-h-[250px] relative ${showStats ? 'max-h-[calc(100vh-360px)]' : 'max-h-[calc(100vh-250px)]'}`}>
             <table className="w-full text-left text-xs text-zinc-300 min-w-[1300px]">
               <thead className="bg-zinc-950 sticky top-0 text-zinc-400 font-semibold border-b border-zinc-800 uppercase tracking-wider text-[10px] z-10">
                 <tr>
